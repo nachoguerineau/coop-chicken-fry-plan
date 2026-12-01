@@ -265,7 +265,7 @@ def main():
             sys.exit(state["error"])
     state["plan_start"] = args.plan_start
     server = ThreadingHTTPServer((HOST, args.port), Handler)
-    print(f"Coop Chicken fry plan running at http://{HOST}:{args.port}  (Ctrl+C to stop)")
+    print(f"Coop Chicken fry plan running at http://{HOST}:{args.port}  (Ctrl+C to stop)", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
