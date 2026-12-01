@@ -1,7 +1,7 @@
-"""Coop Chicken fry plan: a small local web page for the kitchen.
+"""Coop Chicken fry plan: a small local web app for the kitchen and the owner.
 
 Run:  python3 app.py --data path/to/toast_hourly_sales.csv
-Then open http://127.0.0.1:8765
+Then open http://127.0.0.1:8765  (kitchen view)  and  /owner  (owner dashboard)
 """
 
 import argparse
@@ -18,6 +18,8 @@ HOST = "127.0.0.1"
 DEFAULT_COST = 1.00        # ASSUMED $ per piece (raw chicken, breading, oil)
 LBS_PER_PIECE = 0.42       # from the supplied waste file (lbs / pieces)
 MAX_UPLOAD_BYTES = 5_000_000
+STATIC = Path(__file__).with_name("static")
+DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 state = {"sales": None, "source": None, "error": None, "plan_start": None}
 
@@ -58,172 +60,345 @@ def clock(hhmm):
     return f"{(hour - 1) % 12 + 1}:{minute:02d} {'AM' if hour < 12 else 'PM'}"
 
 
-def render(query):
-    sales = state["sales"]
-    parts = [PAGE_HEAD, upload_form()]
-    if state["error"]:
-        parts.append(f'<p class="error">{html.escape(state["error"])}</p>')
-    if not sales:
-        parts.append("<p>Load the Toast hourly sales export (CSV) to see the plan.</p>")
-        return "".join(parts) + PAGE_FOOT
-    for note in planner.data_warnings(sales):
-        parts.append(f'<p class="warn">{html.escape(note)}</p>')
+def hour_label(hour):
+    return f"{(hour - 1) % 12 + 1} {'AM' if hour < 12 else 'PM'}"
 
-    cost = as_money(query.get("cost"), DEFAULT_COST)
-    if "plan_start" in query:
-        state["plan_start"] = as_date(query["plan_start"])
-    plan_start = state["plan_start"]
-    plan = planner.build_plan(sales, planner.SERVICE_LEVEL, plan_start)
+
+def esc(value):
+    return html.escape(str(value))
+
+
+# ---------------------------------------------------------------- shared
+
+def page(title, active, body, query):
+    """Wrap a view in the shared shell: header with the two views."""
+    keep = {k: query[k] for k in ("store", "day") if k in query}
+    suffix = ("?" + "&amp;".join(f"{k}={quote(str(v))}" for k, v in keep.items())) if keep else ""
+    nav = "".join(
+        f'<a href="{href}{suffix}" class="{"on" if key == active else ""}">{label}</a>'
+        for key, href, label in (("kitchen", "/", "Kitchen"), ("owner", "/owner", "Owner")))
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(title)} · Coop Chicken fry plan</title>
+<link rel="stylesheet" href="/static/app.css"></head>
+<body class="view-{active}">
+<header class="topbar"><div class="brand"><span class="logo" aria-hidden="true"></span>
+<span><b>Coop Chicken</b> <span class="muted">Fry plan</span></span></div>
+<nav class="views" aria-label="Views">{nav}</nav></header>
+<main>{body}</main></body></html>"""
+
+
+def selection(query, plan, sales):
     stores = sorted(plan)
     store = query.get("store") if query.get("store") in plan else stores[0]
-    last_day = max(day for _, day in sales)
-    day = as_int(query.get("day"), (last_day + timedelta(days=1)).weekday(), 0, 6)
+    next_day = (max(day for _, day in sales) + timedelta(days=1)).weekday()
+    return stores, store, as_int(query.get("day"), next_day, 0, 6), next_day
 
-    def link(**changes):
-        params = {"store": store, "day": day, "cost": f"{cost:.2f}", **changes}
-        return "/?" + "&amp;".join(f"{k}={quote(str(v))}" for k, v in params.items())
 
-    parts.append('<nav class="tabs">' + "".join(
-        f'<a class="{"on" if s == store else ""}" href="{link(store=s)}">{html.escape(s)}</a>'
-        for s in stores) + "</nav>")
-    parts.append('<nav class="tabs days">' + "".join(
-        f'<a class="{"on" if i == day else ""}" href="{link(day=i)}">{name}</a>'
-        for i, name in enumerate(planner.WEEKDAYS)) + "</nav>")
+def store_day_picker(base, stores, store, day, next_day, extra=""):
+    store_links = "".join(
+        f'<a role="tab" aria-selected="{str(s == store).lower()}" class="{"on" if s == store else ""}" '
+        f'href="{base}?store={quote(s)}&amp;day={day}{extra}">{esc(s)}</a>' for s in stores)
+    day_links = "".join(
+        f'<a role="tab" aria-selected="{str(i == day).lower()}" class="{"on" if i == day else ""}" '
+        f'data-weekday="{i}" href="{base}?store={quote(store)}&amp;day={i}{extra}">'
+        f'<span class="long">{name}</span><span class="short">{name[:2]}</span></a>'
+        for i, name in enumerate(planner.WEEKDAYS))
+    return (f'<div class="pickers"><div class="segmented stores" role="tablist" aria-label="Store">{store_links}</div>'
+            f'<div class="segmented days" role="tablist" aria-label="Day">{day_links}</div></div>')
 
+
+def empty_state(query, active):
+    msg = f'<div class="alert error">{esc(state["error"])}</div>' if state["error"] else ""
+    body = f"""{msg}<section class="card empty"><h1>No sales data loaded yet</h1>
+<p>Load the Toast hourly sales export (CSV with date, location, hour, fried_chicken_pieces_sold).</p>
+{upload_control()}</section>"""
+    return page("Load data", active, body, query)
+
+
+def upload_control():
+    return """<label class="button primary upload">Load Toast hourly export (CSV)
+<input type="file" accept=".csv,text/csv" onchange="upload(this.files[0])"></label>
+<script>
+function upload(file) {
+  if (!file) return;
+  file.text().then(text => fetch('/upload?name=' + encodeURIComponent(file.name), {method: 'POST', body: text}))
+      .then(() => location.reload());
+}
+</script>"""
+
+
+# ---------------------------------------------------------------- kitchen
+
+def kitchen(query):
+    sales = state["sales"]
+    if not sales:
+        return empty_state(query, "kitchen")
+    plan = planner.build_plan(sales, planner.SERVICE_LEVEL, state["plan_start"])
+    stores, store, day, next_day = selection(query, plan, sales)
     rows = plan[store].get(day, [])
     total = sum(r["pieces"] for r in rows)
-    parts.append(f"<h2>{html.escape(store)} &middot; {planner.WEEKDAYS[day]} &middot; {total} pieces</h2>")
-    parts.append('<table class="plan"><tr><th>Drop at</th><th>Pieces</th>'
-                 "<th>Running low? If fewer than&hellip;</th><th>&hellip;fry extra now</th></tr>")
-    for r in rows:
-        for time, pieces in r["batches"]:
-            parts.append(f'<tr><td>{clock(time)}</td><td class="big">{pieces}</td>'
-                         f'<td>{r["low_mark"]} left</td><td>{r["extra"]}</td></tr>')
-    parts.append("</table>")
-    parts.append(
-        '<ul class="rules">'
-        f"<li>Fry each batch at the time shown. Max {planner.MAX_BATCH} pieces, about {planner.COOK_MINUTES} minutes.</li>"
-        "<li>Busier than usual? If the warmer has fewer pieces left than shown, fry the extra pieces right away "
-        "(once per half hour), then keep to the drop times.</li>"
-        f"<li>Throw out chicken {planner.HOLD_MINUTES} minutes after it comes out of the fryer.</li></ul>"
-        '<button onclick="window.print()">Print this sheet</button>')
-    parts.append(owner_section(sales, cost, store, day, plan_start))
-    return "".join(parts) + PAGE_FOOT
+    drops = [(time, pieces, r) for r in rows for time, pieces in r["batches"]]
+    peak = max(rows, key=lambda r: r["pieces"])
 
+    cards = []
+    for time, pieces, r in drops:
+        h, m = map(int, time.split(":"))
+        cards.append(f"""<li class="drop" data-min="{h * 60 + m}">
+<div class="when"><span class="time">{clock(time)}</span><span class="for">for the {hour_label(r['hour'])} hour</span></div>
+<div class="qty"><span class="num">{pieces}</span><span class="unit">pcs</span></div>
+<div class="ifrule"><span class="badge">If low</span>
+<span>Fewer than <b>{r['low_mark']}</b> left &rarr; fry <b>{r['extra']}</b> extra now</span></div></li>""")
+
+    first_time, first_pieces, _ = drops[0]
+    when = "Next service" if day == next_day else DAY_NAMES[day]
+    body = f"""
+{store_day_picker('/', stores, store, day, next_day)}
+<section class="kitchen-grid">
+<aside class="side">
+  <div class="card hero" id="hero">
+    <p class="eyebrow" id="hero-label">First drop</p>
+    <p class="hero-time" id="hero-time">{clock(first_time)}</p>
+    <p class="hero-qty"><span id="hero-qty">{first_pieces}</span> pieces</p>
+    <p class="hero-sub">{esc(store)} &middot; {DAY_NAMES[day]}</p>
+  </div>
+  <div class="card stats">
+    <div><span class="stat">{total}</span><span class="label">pieces</span></div>
+    <div><span class="stat">{len(drops)}</span><span class="label">drops</span></div>
+    <div><span class="stat">{hour_label(peak['hour'])}</span><span class="label">busiest</span></div>
+  </div>
+  <div class="card rules">
+    <h2>House rules</h2>
+    <ul>
+      <li><span class="ico">1</span>Drop at the time shown. Ready in about {planner.COOK_MINUTES} min.</li>
+      <li><span class="ico">2</span>Max {planner.MAX_BATCH} pieces per batch.</li>
+      <li><span class="ico amber">!</span><span><b>If low</b> only: running out faster than usual? Fry the extra right away, at most once per half hour.</span></li>
+      <li><span class="ico red">&times;</span>Toss chicken {planner.HOLD_MINUTES} min after it leaves the fryer.</li>
+    </ul>
+    <button class="button ghost" onclick="window.print()">Print sheet</button>
+  </div>
+</aside>
+<section class="drops-wrap" aria-label="Drops">
+  <div class="list-head"><h1>{esc(store)} &middot; {DAY_NAMES[day]}</h1><span class="muted">{when} &middot; {total} pieces</span></div>
+  <ol class="drops">{''.join(cards)}</ol>
+</section>
+</section>
+<script>
+(function () {{
+  const jsDay = (new Date().getDay() + 6) % 7;            // Monday = 0
+  document.querySelectorAll('.days [data-weekday="' + jsDay + '"]').forEach(a => a.classList.add('today'));
+  if (jsDay !== {day}) return;
+  const now = new Date(), mins = now.getHours() * 60 + now.getMinutes();
+  let next = null;
+  document.querySelectorAll('.drop').forEach(li => {{
+    if (+li.dataset.min < mins) li.classList.add('done');
+    else if (!next) next = li;
+  }});
+  if (!next) {{ document.getElementById('hero-label').textContent = 'All drops done today'; return; }}
+  next.classList.add('next');
+  document.getElementById('hero-label').textContent = 'Next drop';
+  document.getElementById('hero-time').textContent = next.querySelector('.time').textContent;
+  document.getElementById('hero-qty').textContent = next.querySelector('.num').textContent;
+}})();
+</script>"""
+    return page(f"{store} {DAY_NAMES[day]}", "kitchen", body, query)
+
+
+# ---------------------------------------------------------------- owner
 
 def totals(results):
     keys = next(iter(results.values()))
     return {k: sum(r[k] for r in results.values()) for k in keys}
 
 
-def owner_section(sales, cost, store, day, plan_start):
-    """Plan vs current schedule on the same simulated weeks, plus sensitivity."""
+def bars_by_store(results):
+    """Grouped horizontal bars: pieces thrown out per week, now vs plan, per store."""
+    rows = []
+    for name, r in sorted(results.items()):
+        weeks = r["days"] / 7
+        rows.append((name, r["base_waste"] / weeks, r["plan_waste"] / weeks))
+    top = max(max(b, p) for _, b, p in rows) or 1
+    width, label_w, bar_h, gap = 560, 150, 22, 2
+    y, parts = 4, []
+    for name, base, plan in rows:
+        parts.append(f'<text x="0" y="{y + bar_h + 5}" class="axis-label">{esc(name)}</text>')
+        for value, cls, label in ((base, "base", "Now"), (plan, "plan", "Plan")):
+            w = max(2, (width - label_w - 70) * value / top)
+            parts.append(
+                f'<g class="mark"><title>{esc(name)}, {label}: {value:.0f} pieces a week</title>'
+                f'<rect x="{label_w}" y="{y}" width="{w:.1f}" height="{bar_h}" rx="4" class="{cls}"/>'
+                f'<text x="{label_w + w + 8:.1f}" y="{y + bar_h - 6}" class="value">{value:.0f} {label.lower()}</text></g>')
+            y += bar_h + gap
+        y += 20
+    return (f'<svg viewBox="0 0 {width} {y - 16}" role="img" aria-label="Pieces thrown out per week by store, '
+            f'now versus plan">{"".join(parts)}</svg>')
+
+
+def hourly_chart(rows):
+    """Pieces cooked per hour: plan bars vs the fixed 24-per-hour schedule (step line)."""
+    def old(hour):
+        return planner.BASELINE_BATCH if hour in planner.BASELINE_HOURS else 0
+
+    top = max([planner.BASELINE_BATCH] + [r["pieces"] for r in rows]) * 1.12
+    width, height, left, bottom = 560, 230, 32, 28
+    step = (width - left) / len(rows)
+    bar_w = step - 8
+    plot_h = height - bottom - 8
+
+    def ypos(v):
+        return 8 + plot_h * (1 - v / top)
+
+    parts = []
+    for tick in (12, 24, 36):
+        if tick < top:
+            parts.append(f'<line x1="{left}" x2="{width}" y1="{ypos(tick):.1f}" y2="{ypos(tick):.1f}" class="grid"/>'
+                         f'<text x="{left - 8}" y="{ypos(tick) + 4:.1f}" class="tick" text-anchor="end">{tick}</text>')
+    for i, r in enumerate(rows):
+        x = left + i * step + 4
+        parts.append(
+            f'<g class="mark"><title>{hour_label(r["hour"])}: plan {r["pieces"]} pieces, now {old(r["hour"])}</title>'
+            f'<rect x="{left + i * step:.1f}" y="8" width="{step:.1f}" height="{plot_h}" class="hit"/>'
+            f'<rect x="{x:.1f}" y="{ypos(r["pieces"]):.1f}" width="{bar_w:.1f}" height="{ypos(0) - ypos(r["pieces"]):.1f}" rx="4" class="plan"/>'
+            f'<text x="{x + bar_w / 2:.1f}" y="{height - 8}" class="tick" text-anchor="middle">{(r["hour"] - 1) % 12 + 1}</text></g>')
+    points = []
+    for i, r in enumerate(rows):
+        y = ypos(old(r["hour"]))
+        points += [f"{left + i * step:.1f},{y:.1f}", f"{left + (i + 1) * step:.1f},{y:.1f}"]
+    parts.append(f'<polyline points="{" ".join(points)}" class="base-line"/>')
+    parts.append(f'<line x1="{left}" x2="{width}" y1="{ypos(0):.1f}" y2="{ypos(0):.1f}" class="baseline"/>')
+    return (f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="Pieces cooked per hour, plan versus '
+            f'the current 24 per hour">{"".join(parts)}</svg>')
+
+
+def owner(query):
+    sales = state["sales"]
+    if not sales:
+        return empty_state(query, "owner")
+    cost = as_money(query.get("cost"), DEFAULT_COST)
+    if "plan_start" in query:
+        state["plan_start"] = as_date(query["plan_start"])
+    plan_start = state["plan_start"]
+    plan = planner.build_plan(sales, planner.SERVICE_LEVEL, plan_start)
+    stores, store, day, next_day = selection(query, plan, sales)
+    extra = f"&amp;cost={cost:.2f}"
+    alerts = "".join(f'<div class="alert warn">{esc(n)}</div>' for n in planner.data_warnings(sales))
+    if state["error"]:
+        alerts = f'<div class="alert error">{esc(state["error"])}</div>' + alerts
+
     try:
         results = planner.backtest(sales, planner.SERVICE_LEVEL, planner.HOLD_MINUTES, plan_start=plan_start)
     except planner.DataError as exc:
-        return f'<section class="owner"><h2>For the owner</h2><p>{html.escape(str(exc))}</p></section>'
+        results = None
+        alerts += f'<div class="alert warn">{esc(exc)} Savings appear once there is more history.</div>'
 
-    def per_week(r, key):
-        return r[key] / (r["days"] / 7)
+    first, last = min(d for _, d in sales), max(d for _, d in sales)
+    settings = f"""<section class="card settings" id="settings"><h2>Data &amp; settings</h2>
+<p class="muted">Sales data: <b>{esc(state['source'])}</b> &middot; {first:%b %d} to {last:%b %d, %Y} &middot; {len(stores)} stores</p>
+<div class="settings-row">{upload_control()}
+<form method="get" action="/owner" class="form">
+<input type="hidden" name="store" value="{esc(store)}"><input type="hidden" name="day" value="{day}">
+<label><span>Cost per piece <i class="hint">assumption</i></span><span class="input-wrap">$<input name="cost" inputmode="decimal" value="{cost:.2f}"></span></label>
+<label><span>Kitchen started this plan on <i class="hint">empty = still on 24 every hour</i></span>
+<input type="date" name="plan_start" value="{plan_start or ''}"></label>
+<button class="button primary">Update</button></form></div></section>"""
 
-    rows = []
-    for name, r in sorted(results.items()):
-        for label, prefix in (("Now (24 every hour)", "base"), ("With this plan", "plan")):
-            rows.append(
-                f"<tr><td>{html.escape(name) if prefix == 'base' else ''}</td><td>{label}</td>"
-                f"<td>{per_week(r, prefix + '_cooked'):.0f}</td><td>{per_week(r, prefix + '_waste'):.0f}</td>"
-                f"<td>{per_week(r, prefix + '_short'):.0f}</td><td>{per_week(r, prefix + '_short_hours'):.1f}</td>"
-                f"<td>{r[prefix + '_lunch_out_days']} of {r['days']}</td></tr>")
+    if not results:
+        body = f"{alerts}{settings}"
+        return page("Owner", "owner", body, query)
+
     t = totals(results)
     weeks = t["days"] / 7 / len(results)
-    saved = (t["base_waste"] - t["plan_waste"]) / weeks
-    short_cut = 1 - t["plan_short"] / t["base_short"] if t["base_short"] else 0
+    per_wk = {k: t[k] / weeks for k in t}
+    saved = per_wk["base_waste"] - per_wk["plan_waste"]
+    test_days = t["days"] // len(results)
+
+    def kpi(label, now, new, unit, fmt="{:.0f}"):
+        change = (new - now) / now if now else 0
+        good = change <= 0
+        return f"""<div class="card kpi"><p class="eyebrow">{label}</p>
+<p class="kpi-main">{fmt.format(new)}<span class="unit">{unit}</span></p>
+<p class="kpi-sub"><span class="delta {'good' if good else 'bad'}">{'&darr;' if change <= 0 else '&uarr;'} {abs(change):.0%}</span>
+vs {fmt.format(now)} today</p></div>"""
+
+    kpis = (
+        kpi("Thrown out / week", per_wk["base_waste"], per_wk["plan_waste"], " pcs")
+        + kpi("Customers short / week", per_wk["base_short"], per_wk["plan_short"], " pcs")
+        + kpi(f"Days out at lunch, last {test_days} days", t["base_lunch_out_days"], t["plan_lunch_out_days"], " days")
+        + f"""<div class="card kpi money"><p class="eyebrow">Projected saving / year</p>
+<p class="kpi-main">${saved * cost * 52:,.0f}</p>
+<p class="kpi-sub">{saved:.0f} pcs ({saved * LBS_PER_PIECE:.0f} lb) less waste a week at ${cost:.2f}/pc &middot; <a href="#settings">change</a></p></div>""")
+
+    store_rows = []
+    for name, r in sorted(results.items()):
+        w = r["days"] / 7
+        for label, p in (("Now: 24 every hour", "base"), ("Plan", "plan")):
+            store_rows.append(
+                f"<tr class='{p}'><th scope='row'>{esc(name) if p == 'base' else ''}</th><td><span class='key {p}'></span>{label}</td>"
+                f"<td>{r[p + '_cooked'] / w:.0f}</td><td>{r[p + '_waste'] / w:.0f}</td>"
+                f"<td>{r[p + '_short'] / w:.0f}</td><td>{r[p + '_short_hours'] / w:.1f}</td>"
+                f"<td>{r[p + '_lunch_out_days']} of {r['days']}</td></tr>")
 
     sens = []
     for q in (0.5, planner.SERVICE_LEVEL, 0.75):
         s = totals(planner.backtest(sales, q, planner.HOLD_MINUTES, plan_start=plan_start))
         s_saved = (s["base_waste"] - s["plan_waste"]) / weeks
-        mark = " (used)" if q == planner.SERVICE_LEVEL else ""
-        sens.append(f"<tr><td>{q:.0%}{mark}</td><td>{s_saved:.0f}</td>"
-                    f"<td>{s['plan_short'] / weeks:.0f} vs {s['base_short'] / weeks:.0f}</td>"
-                    f"<td>{s['plan_lunch_out_days']} vs {s['base_lunch_out_days']}</td>"
+        mark = ' <span class="chip used">used</span>' if q == planner.SERVICE_LEVEL else ""
+        sens.append(f"<tr><th scope='row'>{q:.0%}{mark}</th><td>{s_saved:.0f}</td>"
+                    f"<td>{s['plan_short'] / weeks:.0f} <span class='muted'>vs {s['base_short'] / weeks:.0f}</span></td>"
                     + "".join(f"<td>${s_saved * c * 52:,.0f}</td>" for c in (0.75, 1.00, 1.50)) + "</tr>")
 
-    return f"""
-<section class="owner"><h2>For the owner: what this is worth</h2>
-<p>Tested on the last {t['days'] // len(results)} days of sales, one week at a time. Each week was planned using only
-the weeks before it, and both schedules were run through the same simulation (same demand, same {planner.HOLD_MINUTES}-minute hold).
-Figures are per store per week.</p>
-<table><tr><th>Store</th><th>Schedule</th><th>Cooked</th><th>Thrown out</th><th>Customers short (pcs)</th>
-<th>Hours that ran short</th><th>Days out at lunch</th></tr>{''.join(rows)}</table>
-<p class="money">Both stores: about <b>{saved:.0f} fewer pieces thrown out a week</b> ({saved * LBS_PER_PIECE:.0f} lb),
-worth <b>${saved * cost:,.0f} a week / ${saved * cost * 52:,.0f} a year</b> at ${cost:.2f} a piece,
-and <b>{short_cut:.0%} fewer pieces short</b> for customers.</p>
-<form method="get" action="/">
-<input type="hidden" name="store" value="{html.escape(store)}"><input type="hidden" name="day" value="{day}">
-<label>Cost per piece $ <input name="cost" value="{cost:.2f}" size="5"></label>
-<label>Kitchen started using this plan on <input type="date" name="plan_start" value="{plan_start or ''}"></label>
-<button>Update</button></form>
-<p class="note">Set the start date once the kitchen follows this plan. Sales only show when chicken ran out if we know
-what was cooked, so from that date the tool judges sell-outs against the plan it gave the kitchen, not the old 24-per-hour schedule.
-Leave it empty while the kitchen is still on the old schedule.</p>
-<h3>How sure is this?</h3>
-<table><tr><th>Coverage</th><th>Pieces saved / week</th><th>Short / week (plan vs now)</th>
-<th>Days out at lunch (plan vs now)</th><th>$/yr at $0.75</th><th>$/yr at $1.00</th><th>$/yr at $1.50</th></tr>
-{''.join(sens)}</table>
-<h3>Facts and assumptions</h3>
-<ul class="note">
-<li><b>From your data:</b> pieces sold per store, day and hour ({min(d for _, d in sales)} to {max(d for _, d in sales)}).</li>
-<li><b>Kitchen schedule:</b> {"old 24-per-hour schedule throughout" if not plan_start else f"old schedule until {plan_start}, this plan from then on"}.</li>
-<li><b>Confirmed by you:</b> batches up to {planner.MAX_BATCH} pieces, about {planner.COOK_MINUTES} minutes to cook,
-{planner.HOLD_MINUTES}-minute hold, current schedule 24 pieces every hour 11 AM-8 PM.</li>
-<li><b>Estimated:</b> demand in hours that sold out (sales only show a minimum there); sales spread evenly within each half hour.</li>
-<li><b>Assumed:</b> cost per piece (change it above); next week looks like the last {planner.HISTORY_WEEKS} weeks for the same weekday.
-Lost sales are counted in pieces, not dollars (no menu prices in the data). The kitchen follows the drop times and the extra-batch rule.</li>
-</ul></section>"""
+    rows = plan[store].get(day, [])
+    schedule_note = ("is still on 24 every hour" if not plan_start
+                     else f"switched to this plan on {plan_start:%b %d}")
+    body = f"""{alerts}
+<section class="owner-head"><div><h1>What the new plan is worth</h1>
+<p class="muted">The last {test_days} days, one week at a time: each week planned only from the weeks before it, then the plan
+and today's schedule run through the same simulation (same demand, same {planner.HOLD_MINUTES}-minute hold).</p></div>
+<a class="button ghost" href="#settings">Data &amp; settings</a></section>
+<section class="kpis">{kpis}</section>
+<section class="owner-grid">
+<div class="card"><h2>Thrown out per week, by store</h2>
+<p class="legend"><span class="key base"></span>Now: 24 every hour <span class="key plan"></span>Plan</p>
+{bars_by_store(results)}</div>
+<div class="card"><h2>Pieces cooked per hour</h2>
+{store_day_picker('/owner', stores, store, day, next_day, extra)}
+<p class="legend"><span class="key plan"></span>Plan &middot; {esc(store)} {DAY_NAMES[day]} <span class="key line"></span>Now: 24 every hour</p>
+{hourly_chart(rows)}
+<p class="muted small">Chicken moves out of the quiet afternoon and into the lunch and dinner peaks.</p></div>
+</section>
+<section class="card"><h2>Store by store, per week</h2><div class="table-wrap"><table>
+<thead><tr><th>Store</th><th>Schedule</th><th>Cooked</th><th>Thrown out</th><th>Customers short</th><th>Hours short</th><th>Days out at lunch</th></tr></thead>
+<tbody>{''.join(store_rows)}</tbody></table></div></section>
+<section class="owner-grid">
+<div class="card"><h2>How sure is this?</h2>
+<p class="muted small">Coverage: how busy an hour the plan cooks for before the "if low" rule kicks in.</p>
+<div class="table-wrap"><table><thead><tr><th>Coverage</th><th>Pcs saved / wk</th><th>Short / wk</th>
+<th>$/yr at $0.75</th><th>$/yr at $1.00</th><th>$/yr at $1.50</th></tr></thead><tbody>{''.join(sens)}</tbody></table></div></div>
+<div class="card"><h2>Facts and assumptions</h2><ul class="facts">
+<li><span class="chip fact">Data</span><span>Pieces sold per store, day and hour, {first:%b %d} to {last:%b %d}.</span></li>
+<li><span class="chip fact">Confirmed</span><span>Batches up to {planner.MAX_BATCH}, {planner.COOK_MINUTES} min to cook, {planner.HOLD_MINUTES}-min hold; today 24 every hour, 11 AM to 8 PM.</span></li>
+<li><span class="chip est">Estimated</span><span>Demand in hours that sold out (sales only show a minimum); sales even within each half hour.</span></li>
+<li><span class="chip assume">Assumed</span><span>${cost:.2f} per piece; next week looks like the last {planner.HISTORY_WEEKS} weeks; the kitchen follows the drops and the "if low" rule; the kitchen {schedule_note}.</span></li>
+<li><span class="chip assume">Not valued</span><span>Lost sales are counted in pieces, not dollars: no menu prices in the data.</span></li>
+</ul></div></section>
+{settings}"""
+    return page("Owner", "owner", body, query)
 
 
-def upload_form():
-    source = html.escape(state["source"] or "no file loaded")
-    return f"""<header><h1>Coop Chicken fry plan</h1>
-<p class="src">Data: {source}</p>
-<label class="upload">Load new Toast hourly export (CSV):
-<input type="file" accept=".csv,text/csv" onchange="upload(this.files[0])"></label></header>
-<script>
-function upload(file) {{
-  if (!file) return;
-  file.text().then(text => fetch('/upload?name=' + encodeURIComponent(file.name), {{method: 'POST', body: text}}))
-      .then(() => location.reload());
-}}
-</script>"""
-
-
-PAGE_HEAD = """<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Coop Chicken fry plan</title><style>
-body{font-family:system-ui,sans-serif;max-width:760px;margin:0 auto;padding:16px;color:#111;background:#fff}
-h1{margin:0 0 4px}.src{color:#555;margin:0 0 8px}.upload{font-size:14px}
-.tabs{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
-.tabs a{padding:10px 16px;border:2px solid #111;border-radius:8px;text-decoration:none;color:#111;font-weight:600}
-.tabs a.on{background:#111;color:#fff}.days a{padding:8px 12px}
-table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #ccc;padding:8px;text-align:left}
-.plan td{font-size:26px}.plan .big{font-size:40px;font-weight:800}.skip td{color:#777;font-size:20px}
-.rules{font-size:18px}.warn{background:#fff6d6;border:2px solid #b80;padding:8px}.error{background:#fee;border:2px solid #c00;padding:10px}
-.owner{margin-top:40px;border-top:4px solid #111}.owner td,.owner th{font-size:14px}
-.money{font-size:18px}.note{color:#555;font-size:13px}button{font-size:16px;padding:8px 14px}
-@media print{header,.days,.owner,button,.tabs{display:none}}
-</style></head><body>"""
-PAGE_FOOT = "</body></html>"
-
+# ---------------------------------------------------------------- server
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
-        if url.path != "/":
+        query = {k: v[0] for k, v in parse_qs(url.query, keep_blank_values=True).items()}
+        if url.path == "/":
+            self.respond(200, kitchen(query))
+        elif url.path == "/owner":
+            self.respond(200, owner(query))
+        elif url.path == "/static/app.css":
+            self.respond(200, (STATIC / "app.css").read_text(encoding="utf-8"), "text/css")
+        else:
             self.send_error(404)
-            return
-        query = {k: v[0] for k, v in parse_qs(url.query).items()}
-        self.respond(200, render(query))
 
     def do_POST(self):
         url = urlparse(self.path)
@@ -241,10 +416,10 @@ class Handler(BaseHTTPRequestHandler):
                 state["error"] = f"Could not use {name}: it is not a text CSV file."
         self.respond(200, "ok")
 
-    def respond(self, status, body):
+    def respond(self, status, body, content_type="text/html"):
         data = body.encode("utf-8")
         self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", f"{content_type}; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

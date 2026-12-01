@@ -19,8 +19,8 @@ It reads the Toast hourly sales export, so next week's export can be loaded with
    ```
    python3 app.py --data path/to/toast_hourly_sales.csv
    ```
-   You should see: `Coop Chicken fry plan running at http://127.0.0.1:8765`
-4. Open **http://127.0.0.1:8765** in your browser.
+   You should see: `Coop Chicken fry plan running at http://127.0.0.1:8765  (Ctrl+C to stop)`
+4. Open **http://127.0.0.1:8765** in your browser (kitchen view). The owner dashboard is at **http://127.0.0.1:8765/owner**.
 5. Stop it with `Ctrl+C`.
 
 Options: `--port 8000` to use a different port. The server only listens on `127.0.0.1` (your own computer).
@@ -33,19 +33,24 @@ The tests that use the real dataset run only if the file is at `data/coop_chicke
 
 ## What you will see
 
-**Kitchen view (top of the page)**
-- A tab for each store and each weekday. It opens on the day after the last date in the data (for the supplied data: Monday).
-- One row per drop: **drop time, pieces (big)**, and a running-low rule: **"if fewer than N left, fry M extra now"**.
-  Drop times are 12 minutes before the chicken is needed. Busy hours are split into two drops of at most 24.
-- Three rules: fry at the time shown; if the warmer runs low on a busy day, fry the extra pieces right away (at most once per half hour); throw out chicken 90 minutes after it comes out of the fryer.
-- **Print this sheet** prints only the drop table for the fry station.
+Two views, switched at the top right.
 
-**Owner view (further down)**
-- The plan and the current schedule compared on the same simulated weeks: pieces cooked, thrown out, customers left short, hours that ran short, and days that ran out at lunch.
-- Savings in pieces, pounds and dollars (cost per piece is editable), a sensitivity table, and a list of which inputs are facts and which are assumptions.
-- **"Kitchen started using this plan on"**: set this date once the kitchen switches (or start with `--plan-start YYYY-MM-DD`). See "After the switch" below.
+**Kitchen** (`/`, for the fry station)
+- Pick the store and the day (big touch targets; today's weekday is marked with a dot, and the page opens on the next service day after the data).
+- A dark **"Next drop"** card shows the next time and quantity. On today's weekday, past drops are dimmed and the next one is highlighted.
+- One card per drop: **drop time and pieces in large type**. Busy hours have two drops of at most 24, dropped 12 minutes before they are needed.
+- Each card has a separate amber **"If low"** instruction, so scheduled drops are never confused with conditional ones: *fewer than N left, fry M extra now*.
+- House rules: drop at the time shown, max 24 per batch, "If low" only when running low (at most once per half hour), toss after 90 minutes.
+- **Print sheet** prints only the store, day, drops and rules.
+- Layouts: phone = one column, tablet = two columns of touch cards, desktop = sticky summary panel beside a grid of drops.
 
-**Loading next week's export:** use "Load new Toast hourly export" at the top. The file is checked first; if something is wrong (missing column, bad value, duplicate row) the page says exactly what and on which line, and keeps the previous plan. Column names are not case sensitive, extra columns are ignored, and hours with no sales may be left out of the file.
+**Owner** (`/owner`)
+- KPI cards: thrown out per week, customers short per week, days out at lunch, and projected saving per year, each against today's schedule.
+- Charts: pieces thrown out per week by store (now vs plan), and pieces cooked per hour for any store and day (plan bars vs today's 24-per-hour line). Hover for values.
+- Store-by-store table, sensitivity table (coverage and cost per piece), and facts vs assumptions.
+- **Data & settings:** load a new export, set the cost per piece, and set "Kitchen started this plan on" (see "After the switch" below; also `--plan-start YYYY-MM-DD`).
+
+**Loading next week's export:** on the Owner view, use "Load Toast hourly export (CSV)" under Data & settings (or start the app with `--data`). The file is checked first; if something is wrong (missing column, bad value, duplicate row) the page says exactly what and on which line, and keeps the previous plan. Column names are not case sensitive, extra columns are ignored, and hours with no sales may be left out of the file.
 
 ## How the plan is made
 
@@ -104,7 +109,8 @@ About **400 fewer pieces thrown out a week (about 170 lb)**, roughly **$21k a ye
 ## Project layout
 
 ```
-app.py        local web page (standard library http.server)
+app.py        local web app: kitchen view and owner dashboard (standard library http.server)
+static/       stylesheet
 planner.py    data loading, validation, demand estimate, batching, simulation, backtest
 tests/        unit tests (python3 -m unittest)
 ```
