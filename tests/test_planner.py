@@ -56,6 +56,20 @@ class CalculationTests(unittest.TestCase):
                 self.assertLessEqual(max(batches) - min(batches), 1)
         self.assertEqual(p.split_batches(40), [20, 20])
 
+    def test_split_batches_in_standard_steps(self):
+        for step in (6, 8):
+            for pieces in range(step, 73, step):
+                batches = p.split_batches(pieces, step)
+                self.assertEqual(sum(batches), pieces)
+                self.assertTrue(all(b % step == 0 and 0 < b <= p.MAX_BATCH for b in batches))
+        self.assertEqual(p.split_batches(30, 6), [18, 12])
+        self.assertEqual(p.split_batches(32, 8), [16, 16])
+
+    def test_hourly_cooks_round_to_nearest_step(self):
+        slots = {11: (4, 0), 12: (31, 0), 13: (2, 0), 14: (9, 0)}
+        self.assertEqual(p.hourly_cooks(slots, 6), {11: 6, 12: 30, 13: 0, 14: 12})
+        self.assertEqual(p.hourly_cooks(slots, 8), {11: 8, 12: 32, 13: 0, 14: 8})
+
     def test_drop_time_is_cook_time_before_slot(self):
         self.assertEqual(p.drop_time(11, 0, 1), "10:48")
         self.assertEqual(p.drop_time(18, 1, 2), "18:18")
@@ -86,15 +100,15 @@ class CalculationTests(unittest.TestCase):
     def test_simulate_fifo_and_hold_expiry(self):
         # 10 ready at 11:00, 4 sold 11-12. With a 60-min hold the other 6
         # expire at 12:00, so all 4 sold in 12-13 are short.
-        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 60), (6, 4, 1, True, 0))
+        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 60), (6, 4, 1, True, 0, 1))
         # With 90 minutes they still cover 12:00-12:30 (2 pieces), then 4 expire.
-        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 90), (4, 2, 1, True, 0))
+        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 90), (4, 2, 1, True, 0, 1))
         # With 120 minutes they cover the whole 12:00 hour.
-        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 120), (2, 0, 0, False, 0))
+        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 120), (2, 0, 0, False, 0, 1))
 
     def test_simulate_conserves_pieces(self):
         cooks, demand = {11: 30, 12: 10, 13: 0}, {11: 12, 12: 25, 13: 9}
-        waste, short, _, _, _ = p.simulate(cooks, demand, 90)
+        waste, short, _, _, _, _ = p.simulate(cooks, demand, 90)
         self.assertAlmostEqual(sum(cooks.values()) - waste, sum(demand.values()) - short)
 
     def test_second_batch_is_ready_at_half_past(self):
@@ -102,11 +116,13 @@ class CalculationTests(unittest.TestCase):
         self.assertEqual(p.ready_slots(12, 0), [])
 
     def test_hourly_cooks_is_each_hours_target(self):
-        self.assertEqual(p.hourly_cooks({12: (30, 25), 11: (12, 8)}), {11: 12, 12: 30})
+        self.assertEqual(p.hourly_cooks({12: (30, 25), 11: (13, 8)}, 1), {11: 13, 12: 30})
 
     def test_top_up_rule_sizes(self):
         # 30/hour: 6 sell during a 12-minute cook; extra is a quarter hour's sales.
-        self.assertEqual(p.top_up_rule({12: (30, 25), 21: (2, 1)}), {12: (6, 8), 21: (1, 2)})
+        self.assertEqual(p.top_up_rule({12: (30, 25), 21: (2, 1)}, 1), {12: (6, 8), 21: (1, 1)})
+        # In baskets of 6: one basket, or two when a quarter hour sells more than 6.
+        self.assertEqual(p.top_up_rule({12: (30, 25), 21: (2, 1)}, 6), {12: (6, 12), 21: (1, 6)})
 
     def test_extra_batch_rule_covers_a_spike(self):
         cooks, spike = {11: 10, 12: 10}, {11: 20, 12: 10}
@@ -115,7 +131,7 @@ class CalculationTests(unittest.TestCase):
         self.assertLess(with_rule[1], without[1])
         self.assertGreater(with_rule[4], 0)
         # Conservation still holds with extra batches.
-        waste, short, _, _, extra = with_rule
+        waste, short, _, _, extra, _ = with_rule
         self.assertAlmostEqual(sum(cooks.values()) + extra - waste, sum(spike.values()) - short)
 
     def test_demand_profile_flags_sellouts_from_the_fixed_schedule(self):
@@ -128,13 +144,27 @@ class CalculationTests(unittest.TestCase):
         self.assertEqual(typical, 14)
 
 
+class FryerCapacityTests(unittest.TestCase):
+    def test_extra_blocked_when_a_full_load_is_due(self):
+        # 11:00: 6 ready, all sell -> fry 6 extra (own load, ready 11:30).
+        # 11:30: low again, but a full 24 is due at 12:00, so nothing fits.
+        _, _, _, _, extra, loads = p.simulate({11: 6, 12: 24}, {11: 12}, 90, {11: (6, 6)}, 6)
+        self.assertEqual((extra, loads), (6, 3))
+
+    def test_extra_rides_along_with_a_partial_load(self):
+        # Same, but only 6 are due at 12:00: the second extra goes in with
+        # them (same fryer cycle, so no extra load).
+        _, _, _, _, extra, loads = p.simulate({11: 6, 12: 6}, {11: 12}, 90, {11: (6, 6)}, 6)
+        self.assertEqual((extra, loads), (12, 3))
+
+
 class PlanStartTests(unittest.TestCase):
     """Once the kitchen follows the plan, sell-outs must be judged against the
     plan it was given, not the old 24-per-hour schedule."""
 
     def setUp(self):
         start = date(2026, 8, 3)  # a Monday
-        self.sales = {("A", start + p.timedelta(days=d)): {11: 10, 12: 20, 13: 10}
+        self.sales = {("A", start + p.timedelta(days=d)): {11: 12, 12: 18, 13: 12}
                       for d in range(35)}
         self.plan_start = start + p.timedelta(days=28)
 
@@ -143,7 +173,7 @@ class PlanStartTests(unittest.TestCase):
         self.assertFalse(any(flags.values()))
 
     def test_plan_weeks_flag_hours_where_the_plan_ran_out(self):
-        # Plan for week 5 cooks exactly 10/20/10; selling all of it is a sell-out.
+        # Plan for week 5 cooks exactly 12/18/12; selling all of it is a sell-out.
         flags = p.sell_outs(self.sales, 0.75, self.plan_start)
         plan_week = [k for k in flags if k[1] >= self.plan_start]
         self.assertEqual(len(plan_week), 7)
@@ -152,7 +182,7 @@ class PlanStartTests(unittest.TestCase):
 
     def test_plan_start_reaches_build_plan_and_backtest(self):
         plan = p.build_plan(self.sales, 0.75, self.plan_start)
-        self.assertEqual([r["pieces"] for r in plan["A"][0]], [10, 20, 10])
+        self.assertEqual([r["pieces"] for r in plan["A"][0]], [12, 18, 12])
         r = p.backtest(self.sales, 0.75, 90, test_weeks=1, plan_start=self.plan_start)["A"]
         self.assertEqual(r["days"], 7)
 

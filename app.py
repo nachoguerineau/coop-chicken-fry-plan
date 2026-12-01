@@ -21,7 +21,9 @@ MAX_UPLOAD_BYTES = 5_000_000
 STATIC = Path(__file__).with_name("static")
 DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
-state = {"sales": None, "source": None, "error": None, "plan_start": None}
+STEPS = {6: "Baskets of 6 (recommended)", 8: "Baskets of 8", 1: "Any size"}
+
+state = {"sales": None, "source": None, "error": None, "plan_start": None, "step": planner.BATCH_STEP}
 
 
 def load(text, source):
@@ -134,54 +136,48 @@ def kitchen(query):
     sales = state["sales"]
     if not sales:
         return empty_state(query, "kitchen")
-    plan = planner.build_plan(sales, planner.SERVICE_LEVEL, state["plan_start"])
+    step = state["step"]
+    plan = planner.build_plan(sales, planner.SERVICE_LEVEL, state["plan_start"], step)
     stores, store, day, next_day = selection(query, plan, sales)
     rows = plan[store].get(day, [])
     total = sum(r["pieces"] for r in rows)
     drops = [(time, pieces, r) for r in rows for time, pieces in r["batches"]]
-    peak = max(rows, key=lambda r: r["pieces"])
 
-    cards = []
+    def ready(time):
+        h, m = map(int, time.split(":"))
+        m += planner.COOK_MINUTES
+        return clock(f"{h + m // 60}:{m % 60:02d}")
+
+    items = []
     for time, pieces, r in drops:
         h, m = map(int, time.split(":"))
-        cards.append(f"""<li class="drop" data-min="{h * 60 + m}">
-<div class="when"><span class="time">{clock(time)}</span><span class="for">for the {hour_label(r['hour'])} hour</span></div>
-<div class="qty"><span class="num">{pieces}</span><span class="unit">pcs</span></div>
-<div class="ifrule"><span class="badge">If low</span>
-<span>Fewer than <b>{r['low_mark']}</b> left &rarr; fry <b>{r['extra']}</b> extra now</span></div></li>""")
-
-    first_time, first_pieces, _ = drops[0]
-    when = "Next service" if day == next_day else DAY_NAMES[day]
+        items.append(f'<li data-min="{h * 60 + m}" data-low="{r["low_mark"]}" data-extra="{r["extra"]}">'
+                     f'<span class="t">{clock(time)}</span><span class="n">{pieces}</span>'
+                     f'<span class="r">{ready(time)}</span></li>')
+    first_time, first_pieces, first_row = drops[0]
     body = f"""
 {store_day_picker('/', stores, store, day, next_day)}
 <section class="kitchen-grid">
-<aside class="side">
-  <div class="card hero" id="hero">
-    <p class="eyebrow" id="hero-label">First drop</p>
-    <p class="hero-time" id="hero-time">{clock(first_time)}</p>
-    <p class="hero-qty"><span id="hero-qty">{first_pieces}</span> pieces</p>
-    <p class="hero-sub">{esc(store)} &middot; {DAY_NAMES[day]}</p>
+  <div class="now">
+    <div class="card hero" aria-live="polite">
+      <p class="eyebrow" id="hero-label">First drop &middot; {esc(store)} &middot; {DAY_NAMES[day]}</p>
+      <div class="hero-main">
+        <div><span class="k">Start</span><span class="big" id="hero-time">{clock(first_time)}</span><span class="sub" id="hero-in"></span></div>
+        <div class="fry"><span class="k">Fry</span><span class="big" id="hero-qty">{first_pieces}</span><span class="sub">pieces</span></div>
+        <div><span class="k">Ready</span><span class="mid" id="hero-ready">{ready(first_time)}</span></div>
+      </div>
+    </div>
+    <div class="card low"><span class="badge">If low</span>
+      <span>Fewer than <b id="low-n">{first_row['low_mark']}</b> in the warmer? Fry <b id="low-x">{first_row['extra']}</b> more now.</span></div>
+    <p class="rules-line">Max {planner.MAX_BATCH} per load &middot; {planner.COOK_MINUTES} min cook &middot; toss after {planner.HOLD_MINUTES} min
+      <button class="button ghost small-btn" onclick="window.print()">Print</button></p>
   </div>
-  <div class="card stats">
-    <div><span class="stat">{total}</span><span class="label">pieces</span></div>
-    <div><span class="stat">{len(drops)}</span><span class="label">drops</span></div>
-    <div><span class="stat">{hour_label(peak['hour'])}</span><span class="label">busiest</span></div>
-  </div>
-  <div class="card rules">
-    <h2>House rules</h2>
-    <ul>
-      <li><span class="ico">1</span>Drop at the time shown. Ready in about {planner.COOK_MINUTES} min.</li>
-      <li><span class="ico">2</span>Max {planner.MAX_BATCH} pieces per batch.</li>
-      <li><span class="ico amber">!</span><span><b>If low</b> only: running out faster than usual? Fry the extra right away, at most once per half hour.</span></li>
-      <li><span class="ico red">&times;</span>Toss chicken {planner.HOLD_MINUTES} min after it leaves the fryer.</li>
-    </ul>
-    <button class="button ghost" onclick="window.print()">Print sheet</button>
-  </div>
-</aside>
-<section class="drops-wrap" aria-label="Drops">
-  <div class="list-head"><h1>{esc(store)} &middot; {DAY_NAMES[day]}</h1><span class="muted">{when} &middot; {total} pieces</span></div>
-  <ol class="drops">{''.join(cards)}</ol>
-</section>
+  <section class="schedule card" aria-label="Today's drops">
+    <h1 class="print-only">{esc(store)} &middot; {DAY_NAMES[day]}</h1>
+    <div class="sched-head"><span>Start</span><span>Fry</span><span>Ready</span></div>
+    <ol class="sched">{''.join(items)}</ol>
+    <p class="muted small">{len(drops)} drops &middot; {total} pieces &middot; extras only when low</p>
+  </section>
 </section>
 <script>
 (function () {{
@@ -190,15 +186,20 @@ def kitchen(query):
   if (jsDay !== {day}) return;
   const now = new Date(), mins = now.getHours() * 60 + now.getMinutes();
   let next = null;
-  document.querySelectorAll('.drop').forEach(li => {{
+  document.querySelectorAll('.sched li').forEach(li => {{
     if (+li.dataset.min < mins) li.classList.add('done');
     else if (!next) next = li;
   }});
-  if (!next) {{ document.getElementById('hero-label').textContent = 'All drops done today'; return; }}
+  const set = (id, v) => document.getElementById(id).textContent = v;
+  if (!next) {{ set('hero-label', 'All drops done for today'); return; }}
   next.classList.add('next');
-  document.getElementById('hero-label').textContent = 'Next drop';
-  document.getElementById('hero-time').textContent = next.querySelector('.time').textContent;
-  document.getElementById('hero-qty').textContent = next.querySelector('.num').textContent;
+  set('hero-label', 'Next drop');
+  set('hero-time', next.querySelector('.t').textContent);
+  set('hero-qty', next.querySelector('.n').textContent);
+  set('hero-ready', next.querySelector('.r').textContent);
+  set('low-n', next.dataset.low); set('low-x', next.dataset.extra);
+  const wait = +next.dataset.min - mins;
+  set('hero-in', wait <= 0 ? 'now' : 'in ' + wait + ' min');
 }})();
 </script>"""
     return page(f"{store} {DAY_NAMES[day]}", "kitchen", body, query)
@@ -277,8 +278,10 @@ def owner(query):
     cost = as_money(query.get("cost"), DEFAULT_COST)
     if "plan_start" in query:
         state["plan_start"] = as_date(query["plan_start"])
-    plan_start = state["plan_start"]
-    plan = planner.build_plan(sales, planner.SERVICE_LEVEL, plan_start)
+    if as_int(query.get("step"), 0, 0, 99) in STEPS:
+        state["step"] = int(query["step"])
+    plan_start, step = state["plan_start"], state["step"]
+    plan = planner.build_plan(sales, planner.SERVICE_LEVEL, plan_start, step)
     stores, store, day, next_day = selection(query, plan, sales)
     extra = f"&amp;cost={cost:.2f}"
     alerts = "".join(f'<div class="alert warn">{esc(n)}</div>' for n in planner.data_warnings(sales))
@@ -286,7 +289,7 @@ def owner(query):
         alerts = f'<div class="alert error">{esc(state["error"])}</div>' + alerts
 
     try:
-        results = planner.backtest(sales, planner.SERVICE_LEVEL, planner.HOLD_MINUTES, plan_start=plan_start)
+        results = planner.backtest(sales, planner.SERVICE_LEVEL, planner.HOLD_MINUTES, plan_start=plan_start, step=step)
     except planner.DataError as exc:
         results = None
         alerts += f'<div class="alert warn">{esc(exc)} Savings appear once there is more history.</div>'
@@ -298,6 +301,8 @@ def owner(query):
 <form method="get" action="/owner" class="form">
 <input type="hidden" name="store" value="{esc(store)}"><input type="hidden" name="day" value="{day}">
 <label><span>Cost per piece <i class="hint">assumption</i></span><span class="input-wrap">$<input name="cost" inputmode="decimal" value="{cost:.2f}"></span></label>
+<label><span>Batch standard <i class="hint">our recommendation, not an owner rule</i></span>
+<select name="step">{''.join(f'<option value="{k}"{" selected" if k == step else ""}>{v}</option>' for k, v in STEPS.items())}</select></label>
 <label><span>Kitchen started this plan on <i class="hint">empty = still on 24 every hour</i></span>
 <input type="date" name="plan_start" value="{plan_start or ''}"></label>
 <button class="button primary">Update</button></form></div></section>"""
@@ -335,17 +340,32 @@ vs {fmt.format(now)} today</p></div>"""
             store_rows.append(
                 f"<tr class='{p}'><th scope='row'>{esc(name) if p == 'base' else ''}</th><td><span class='key {p}'></span>{label}</td>"
                 f"<td>{r[p + '_cooked'] / w:.0f}</td><td>{r[p + '_waste'] / w:.0f}</td>"
-                f"<td>{r[p + '_short'] / w:.0f}</td><td>{r[p + '_short_hours'] / w:.1f}</td>"
-                f"<td>{r[p + '_lunch_out_days']} of {r['days']}</td></tr>")
+                f"<td>{r[p + '_short'] / w:.0f}</td><td>{r[p + '_lunch_out_days']} of {r['days']}</td>"
+                f"<td>{r[p + '_loads'] / w:.0f}</td></tr>")
 
     sens = []
     for q in (0.5, planner.SERVICE_LEVEL, 0.75):
-        s = totals(planner.backtest(sales, q, planner.HOLD_MINUTES, plan_start=plan_start))
+        s = totals(planner.backtest(sales, q, planner.HOLD_MINUTES, plan_start=plan_start, step=step))
         s_saved = (s["base_waste"] - s["plan_waste"]) / weeks
         mark = ' <span class="chip used">used</span>' if q == planner.SERVICE_LEVEL else ""
         sens.append(f"<tr><th scope='row'>{q:.0%}{mark}</th><td>{s_saved:.0f}</td>"
                     f"<td>{s['plan_short'] / weeks:.0f} <span class='muted'>vs {s['base_short'] / weeks:.0f}</span></td>"
                     + "".join(f"<td>${s_saved * c * 52:,.0f}</td>" for c in (0.75, 1.00, 1.50)) + "</tr>")
+
+    compare = []
+    base_t = None
+    for k, label in STEPS.items():
+        c = totals(planner.backtest(sales, planner.SERVICE_LEVEL, planner.HOLD_MINUTES, plan_start=plan_start, step=k))
+        base_t = base_t or c
+        cw = c["days"] / 7 / len(results)
+        mark = ' <span class="chip used">in use</span>' if k == step else ""
+        compare.append(f"<tr><th scope='row'>{label}{mark}</th><td>{c['plan_waste'] / cw:.0f}</td><td>{c['plan_short'] / cw:.0f}</td>"
+                       f"<td>{c['plan_lunch_out_days']}</td><td>{c['plan_loads'] / cw / 7 / len(results):.1f}</td>"
+                       f"<td>${(c['base_waste'] - c['plan_waste']) / cw * cost * 52:,.0f}</td></tr>")
+    bw = base_t["days"] / 7 / len(results)
+    compare.insert(0, f"<tr class='base'><th scope='row'>Today: 24 every hour</th><td>{base_t['base_waste'] / bw:.0f}</td>"
+                      f"<td>{base_t['base_short'] / bw:.0f}</td><td>{base_t['base_lunch_out_days']}</td>"
+                      f"<td>{base_t['base_loads'] / bw / 7 / len(results):.1f}</td><td>&ndash;</td></tr>")
 
     rows = plan[store].get(day, [])
     schedule_note = ("is still on 24 every hour" if not plan_start
@@ -367,8 +387,13 @@ and today's schedule run through the same simulation (same demand, same {planner
 <p class="muted small">Chicken moves out of the quiet afternoon and into the lunch and dinner peaks.</p></div>
 </section>
 <section class="card"><h2>Store by store, per week</h2><div class="table-wrap"><table>
-<thead><tr><th>Store</th><th>Schedule</th><th>Cooked</th><th>Thrown out</th><th>Customers short</th><th>Hours short</th><th>Days out at lunch</th></tr></thead>
+<thead><tr><th>Store</th><th>Schedule</th><th>Cooked</th><th>Thrown out</th><th>Customers short</th><th>Days out at lunch</th><th>Fryer loads</th></tr></thead>
 <tbody>{''.join(store_rows)}</tbody></table></div></section>
+<section class="card"><h2>Batch standard</h2>
+<p class="muted small">Both stores, per week, same test. Standard baskets make every drop and every "if low" extra a fixed size the
+kitchen can learn; they give up a little of the theoretical saving. Recommended: baskets of 6 (an operating standard we propose, not a constraint from the owner).</p>
+<div class="table-wrap"><table><thead><tr><th>Schedule</th><th>Thrown out</th><th>Customers short</th><th>Days out at lunch (of {t['days']})</th>
+<th>Fryer loads / store / day</th><th>Saving / yr at ${cost:.2f}</th></tr></thead><tbody>{''.join(compare)}</tbody></table></div></section>
 <section class="owner-grid">
 <div class="card"><h2>How sure is this?</h2>
 <p class="muted small">Coverage: how busy an hour the plan cooks for before the "if low" rule kicks in.</p>
@@ -378,6 +403,7 @@ and today's schedule run through the same simulation (same demand, same {planner
 <li><span class="chip fact">Data</span><span>Pieces sold per store, day and hour, {first:%b %d} to {last:%b %d}.</span></li>
 <li><span class="chip fact">Confirmed</span><span>Batches up to {planner.MAX_BATCH}, {planner.COOK_MINUTES} min to cook, {planner.HOLD_MINUTES}-min hold; today 24 every hour, 11 AM to 8 PM.</span></li>
 <li><span class="chip est">Estimated</span><span>Demand in hours that sold out (sales only show a minimum); sales even within each half hour.</span></li>
+<li><span class="chip assume">Proposed</span><span>{STEPS[step]}: our recommended operating standard, not a constraint from the owner.</span></li>
 <li><span class="chip assume">Assumed</span><span>${cost:.2f} per piece; next week looks like the last {planner.HISTORY_WEEKS} weeks; the kitchen follows the drops and the "if low" rule; the kitchen {schedule_note}.</span></li>
 <li><span class="chip assume">Not valued</span><span>Lost sales are counted in pieces, not dollars: no menu prices in the data.</span></li>
 </ul></div></section>

@@ -15,6 +15,7 @@ REQUIRED_COLUMNS = ("date", "location", "hour", "fried_chicken_pieces_sold")
 WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 MAX_BATCH = 24          # pieces per fryer batch (confirmed by the owner)
+BATCH_STEP = 6          # recommended standard: batches in multiples of 6 (not an owner constraint)
 COOK_MINUTES = 12       # drop this many minutes before the hour it is needed
 HOLD_MINUTES = 90       # max time under the heat lamp (confirmed by the owner)
 SERVICE_LEVEL = 0.6     # plan for a slightly busier than typical hour; spikes are covered by the extra-batch rule (see README)
@@ -115,7 +116,7 @@ def _parse_hour(value):
     return hour
 
 
-def sold_out_hours(day_sales, cooks=None):
+def sold_out_hours(day_sales, cooks=None, step=1):
     """Hours that ended with no chicken left (sales there understate demand).
 
     cooks=None means the old fixed schedule (24 at the top of each hour,
@@ -136,7 +137,7 @@ def sold_out_hours(day_sales, cooks=None):
         return out
     lots = []
     for hour in sorted(day_sales):
-        ready = ready_slots(hour, cooks.get(hour, 0))
+        ready = ready_slots(hour, cooks.get(hour, 0), step)
         unmet = 0.0
         for slot in (hour * 2, hour * 2 + 1):
             lots += [[s, n] for s, n in ready if s == slot]
@@ -147,7 +148,7 @@ def sold_out_hours(day_sales, cooks=None):
     return out
 
 
-def sell_outs(sales, q, plan_start=None):
+def sell_outs(sales, q, plan_start=None, step=BATCH_STEP):
     """{(location, date): sold-out hours} for every store-day.
 
     Before `plan_start` the kitchen cooked the fixed schedule. From
@@ -166,7 +167,7 @@ def sell_outs(sales, q, plan_start=None):
         profile = demand_profile(recent_history(history), q, flags) if history else {}
         for key in week:
             slots = profile.get((key[0], key[1].weekday()))
-            flags[key] = sold_out_hours(sales[key], hourly_cooks(slots) if slots else None)
+            flags[key] = sold_out_hours(sales[key], hourly_cooks(slots, step) if slots else None, step)
         week_start += timedelta(days=7)
     return flags
 
@@ -222,10 +223,10 @@ def demand_profile(sales, q, flags=None):
     return dict(profile)
 
 
-def ready_slots(hour, pieces):
+def ready_slots(hour, pieces, step=1):
     """[(slot, pieces)] for one hour's cook. Slots are half hours (hour * 2):
     the first batch is ready on the hour, a second one at half past."""
-    batches = split_batches(pieces)
+    batches = split_batches(pieces, step)
     return [(hour * 2 + i * 2 // len(batches), n) for i, n in enumerate(batches)]
 
 
@@ -242,63 +243,78 @@ def serve(lots, slot, need, hold_minutes):
     return [lot for lot in lots if lot[1] > 0], expired, need
 
 
-def simulate(cooks, demand, hold_minutes, top_up=None):
+def simulate(cooks, demand, hold_minutes, top_up=None, step=1):
     """Run one store-day in half-hour steps, demand split evenly per half hour.
 
     cooks/demand: {hour: pieces}. A piece is discarded `hold_minutes` after
     it is ready. top_up: {hour: (low_mark, extra)}: whenever fewer than
-    low_mark good pieces are left at a half-hour check, `extra` pieces are
-    fried and ready for the next half hour (the kitchen's extra-batch rule).
-    Returns (waste, shortfall, short_hours, ran_short_at_lunch, extra_fried).
+    low_mark good pieces are left at a half-hour check and nothing extra is
+    already frying, `extra` pieces are fried for the next half hour. If a
+    scheduled load is due then, the extra shares the fryer with it, capped
+    at MAX_BATCH in total.
+    Returns (waste, shortfall, short_hours, ran_short_at_lunch, extra_fried, fryer_loads).
     """
     lots, waste, short, short_hours, lunch_out, extra_fried = [], 0.0, 0.0, 0, False, 0
-    pending = []
+    pending, loads = [], 0
+    scheduled = {}
+    for hour, pieces in cooks.items():
+        for slot, n in ready_slots(hour, pieces, step):
+            scheduled[slot] = scheduled.get(slot, 0) + n
+            loads += 1
     for hour in sorted(set(cooks) | set(demand)):
-        ready = ready_slots(hour, cooks.get(hour, 0))
         hour_short = 0.0
         for slot in (hour * 2, hour * 2 + 1):
-            lots += [[s, n] for s, n in ready if s == slot] + [[s, n] for s, n in pending if s == slot]
+            if scheduled.get(slot):
+                lots.append([slot, scheduled[slot]])
+            lots += [[s, n] for s, n in pending if s == slot]
             pending = [[s, n] for s, n in pending if s > slot]
             lots, expired, unmet = serve(lots, slot, demand.get(hour, 0) / 2, hold_minutes)
             waste += expired
             hour_short += unmet
             if top_up and hour in top_up and not pending:
                 low_mark, extra = top_up[hour]
-                if sum(n for _, n in lots) < low_mark:
+                room = MAX_BATCH - scheduled.get(slot + 1, 0)
+                extra = min(extra, room // step * step)
+                if sum(n for _, n in lots) < low_mark and extra > 0:
                     pending.append([slot + 1, extra])
                     extra_fried += extra
+                    loads += 0 if scheduled.get(slot + 1) else 1
         short += hour_short
         short_hours += hour_short > 0
         lunch_out |= hour in LUNCH_HOURS and hour_short > 0
     waste += sum(n for _, n in lots) + sum(n for _, n in pending)
-    return waste, short, short_hours, lunch_out, extra_fried
+    return waste, short, short_hours, lunch_out, extra_fried, loads
 
 
-def top_up_rule(slots):
+def top_up_rule(slots, step=BATCH_STEP):
     """{hour: (low_mark, extra)}: if the warmer has fewer than low_mark pieces
-    (what sells while a batch cooks), fry `extra` now (a quarter hour's sales)."""
-    return {hour: (max(1, math.ceil(target * COOK_MINUTES / 60)), max(2, math.ceil(target / 4)))
+    (what sells while a batch cooks), fry `extra` now: one standard basket,
+    or two at the busiest hours (a quarter hour's sales, rounded up)."""
+    return {hour: (max(1, math.ceil(target * COOK_MINUTES / 60)), step * max(1, math.ceil(target / 4 / step)))
             for hour, (target, _) in slots.items()}
 
 
-def hourly_cooks(slots):
-    """Pieces to cook per hour for one store-day: the hour's target.
+def hourly_cooks(slots, step=BATCH_STEP):
+    """Pieces to cook per hour for one store-day: the hour's target, rounded
+    to the nearest multiple of `step` (standard basket sizes).
 
     Leftovers are deliberately not netted off: busy days tend to be busy all
     day, so the buffer cooked for one hour is usually sold, not carried over.
     (Netting off expected leftovers was tested and ran short more often than
     the current schedule.)
     """
-    return {hour: target for hour, (target, _) in sorted(slots.items())}
+    return {hour: step * math.floor(target / step + 0.5) for hour, (target, _) in sorted(slots.items())}
 
 
-def split_batches(pieces):
-    """Split pieces into the fewest batches of at most MAX_BATCH, as even as possible."""
+def split_batches(pieces, step=1):
+    """Split pieces into the fewest fryer loads of at most MAX_BATCH, each a
+    multiple of `step`, as even as possible."""
     if pieces <= 0:
         return []
-    count = math.ceil(pieces / MAX_BATCH)
-    base, extra = divmod(pieces, count)
-    return [base + 1] * extra + [base] * (count - extra)
+    units, per_load = math.ceil(pieces / step), MAX_BATCH // step
+    count = math.ceil(units / per_load)
+    base, extra = divmod(units, count)
+    return [step * (base + 1)] * extra + [step * base] * (count - extra)
 
 
 def drop_time(hour, batch_index, batch_count):
@@ -308,15 +324,15 @@ def drop_time(hour, batch_index, batch_count):
     return f"{minutes // 60}:{minutes % 60:02d}"
 
 
-def build_plan(sales, q, plan_start=None):
+def build_plan(sales, q, plan_start=None, step=BATCH_STEP):
     """{location: {weekday: [{'hour', 'pieces', 'low_mark', 'extra', 'batches': [(time, pieces)]}]}}."""
     plan = defaultdict(dict)
-    profile = demand_profile(recent_history(sales), q, sell_outs(sales, q, plan_start))
+    profile = demand_profile(recent_history(sales), q, sell_outs(sales, q, plan_start, step))
     for (location, weekday), slots in sorted(profile.items()):
         rows = []
-        rule = top_up_rule(slots)
-        for hour, pieces in hourly_cooks(slots).items():
-            batches = split_batches(pieces)
+        rule = top_up_rule(slots, step)
+        for hour, pieces in hourly_cooks(slots, step).items():
+            batches = split_batches(pieces, step)
             rows.append({
                 "hour": hour,
                 "pieces": pieces,
@@ -333,7 +349,7 @@ def baseline_cooks(hours):
     return {h: (BASELINE_BATCH if h in BASELINE_HOURS else 0) for h in hours}
 
 
-def backtest(sales, q, hold_minutes, test_weeks=4, plan_start=None):
+def backtest(sales, q, hold_minutes, test_weeks=4, plan_start=None, step=BATCH_STEP):
     """Walk-forward test: each of the last `test_weeks` weeks is planned using
     only the data before it, then the plan and the current schedule are run
     through the same simulation against the same demand.
@@ -345,11 +361,11 @@ def backtest(sales, q, hold_minutes, test_weeks=4, plan_start=None):
     """
     last = max(day for _, day in sales)
     first = min(day for _, day in sales)
-    keys = ("days", "demand", "plan_cooked", "plan_extra", "plan_waste", "plan_short", "plan_short_hours",
+    keys = ("days", "demand", "plan_cooked", "plan_extra", "plan_loads", "base_loads", "plan_waste", "plan_short", "plan_short_hours",
             "plan_lunch_out_days", "base_cooked", "base_waste", "base_short",
             "base_short_hours", "base_lunch_out_days")
     results = defaultdict(lambda: dict.fromkeys(keys, 0))
-    flags = sell_outs(sales, q, plan_start)
+    flags = sell_outs(sales, q, plan_start, step)
     for week in range(test_weeks, 0, -1):
         start = last - timedelta(days=7 * week - 1)
         train = {k: v for k, v in sales.items() if k[1] < start}
@@ -368,9 +384,11 @@ def backtest(sales, q, hold_minutes, test_weeks=4, plan_start=None):
             r = results[location]
             r["days"] += 1
             r["demand"] += sum(demand.values())
-            for name, cooks, rule in (("plan", hourly_cooks(slots), top_up_rule(slots)),
+            for name, cooks, rule in (("plan", hourly_cooks(slots, step), top_up_rule(slots, step)),
                                       ("base", baseline_cooks(day_sales), None)):
-                waste, short, short_hours, lunch_out, extra = simulate(cooks, demand, hold_minutes, rule)
+                waste, short, short_hours, lunch_out, extra, loads = simulate(
+                    cooks, demand, hold_minutes, rule, step if name == "plan" else 1)
+                r[name + "_loads"] += loads
                 r[name + "_cooked"] += sum(cooks.values()) + extra
                 if name == "plan":
                     r["plan_extra"] += extra

@@ -35,20 +35,21 @@ The tests that use the real dataset run only if the file is at `data/coop_chicke
 
 Two views, switched at the top right.
 
-**Kitchen** (`/`, for the fry station)
-- Pick the store and the day (big touch targets; today's weekday is marked with a dot, and the page opens on the next service day after the data).
-- A dark **"Next drop"** card shows the next time and quantity. On today's weekday, past drops are dimmed and the next one is highlighted.
-- One card per drop: **drop time and pieces in large type**. Busy hours have two drops of at most 24, dropped 12 minutes before they are needed.
-- Each card has a separate amber **"If low"** instruction, so scheduled drops are never confused with conditional ones: *fewer than N left, fry M extra now*.
-- House rules: drop at the time shown, max 24 per batch, "If low" only when running low (at most once per half hour), toss after 90 minutes.
-- **Print sheet** prints only the store, day, drops and rules.
-- Layouts: phone = one column, tablet = two columns of touch cards, desktop = sticky summary panel beside a grid of drops.
+**Kitchen** (`/`, for the fry station, built for a two-second glance)
+- Pick the store and the day (big touch targets; today's weekday is marked with a dot; the page opens on the next service day after the data).
+- One dominant panel: **Start** time, **Fry** N pieces, **Ready** time, and on today's weekday a countdown ("in 12 min").
+- One amber **"If low"** line for the current hour: *fewer than N in the warmer? Fry 6 more now.*
+- A compact schedule below: Start / Fry / Ready, one row per drop. Past drops are greyed and the next one is highlighted.
+- All quantities come in standard baskets (multiples of 6 by default), at most 24 per load.
+- **Print** gives a one-page sheet: store, day, the schedule and the rules.
+- Layouts: phone = panel then schedule, stacked; tablet = larger type and touch rows; desktop = sticky panel beside the schedule.
 
 **Owner** (`/owner`)
 - KPI cards: thrown out per week, customers short per week, days out at lunch, and projected saving per year, each against today's schedule.
 - Charts: pieces thrown out per week by store (now vs plan), and pieces cooked per hour for any store and day (plan bars vs today's 24-per-hour line). Hover for values.
-- Store-by-store table, sensitivity table (coverage and cost per piece), and facts vs assumptions.
-- **Data & settings:** load a new export, set the cost per piece, and set "Kitchen started this plan on" (see "After the switch" below; also `--plan-start YYYY-MM-DD`).
+- **Batch standard** comparison: today's schedule vs baskets of 6, baskets of 8 and any size (waste, customers short, lunch sell-outs, fryer loads, savings).
+- Store-by-store table (including fryer loads), sensitivity table (coverage and cost per piece), and facts vs assumptions.
+- **Data & settings:** load a new export, set the cost per piece, choose the batch standard, and set "Kitchen started this plan on" (see "After the switch" below; also `--plan-start YYYY-MM-DD`).
 
 **Loading next week's export:** on the Owner view, use "Load Toast hourly export (CSV)" under Data & settings (or start the app with `--data`). The file is checked first; if something is wrong (missing column, bad value, duplicate row) the page says exactly what and on which line, and keeps the previous plan. Column names are not case sensitive, extra columns are ignored, and hours with no sales may be left out of the file.
 
@@ -57,9 +58,22 @@ Two views, switched at the top right.
 1. **Data:** pieces sold per store, date and hour. The last 8 weeks are used, separately for each store, weekday and hour.
 2. **Sell-outs:** sales in an hour that ran out only show a minimum for real demand. Under the old schedule the running stock is rebuilt (24 pieces at the top of each hour, 11 AM to 8 PM) to find those hours.
 3. **Demand per hour:** the 60th percentile of demand for that store, weekday and hour (a slightly busier than typical hour). Sold-out hours are handled with a Kaplan-Meier estimate, the standard method for "at least this many" data, so they push the estimate up instead of being read as quiet hours.
-4. **Drops:** each hour's pieces are fried in batches of at most 24, dropped 12 minutes before they are needed (a second batch is ready at half past). Leftovers are sold first and thrown out at 90 minutes.
-5. **Running-low rule (covers spikes):** N = what sells during one 12-minute cook; M = about a quarter hour's sales. If the warmer has fewer than N pieces, the kitchen fries M extra straight away. This is what lets the base plan be lean: on a normal day it rarely fires, on a busy day it adds chicken before the warmer is empty.
-6. **Why 60%:** tested from 50% to 85% with the running-low rule in place. Going higher saves few short pieces for a lot more waste; going lower wastes less but leaves more customers waiting. 60% is a judgement call between the two, since running out at lunch is the owner's other main complaint. The owner view shows 50% and 75% alongside.
+4. **Drops in standard baskets:** each hour's target is rounded to the nearest multiple of 6 and fried in loads of at most 24 (a second load is ready at half past), dropped 12 minutes before it is needed. Leftovers are sold first and thrown out at 90 minutes.
+5. **"If low" rule (covers spikes):** N = what sells during one 12-minute cook. If the warmer has fewer than N pieces, the kitchen fries one more basket of 6 (two at the busiest hours) straight away. Only one extra at a time; if a load is due at the same time the extra shares the fryer with it, never above 24. On a normal day it rarely fires; on a busy day it adds chicken before the warmer is empty.
+6. **Why 60%:** tested from 50% to 85% with the "if low" rule in place. Going higher saves few short pieces for a lot more waste; going lower wastes less but leaves more customers waiting. 60% is a judgement call between the two, since running out at lunch is the owner's other main complaint. The owner view shows 50% and 75% alongside.
+
+### Batch standard: baskets of 6 (our recommendation, not an owner constraint)
+
+Frying "13" or "2" pieces is not how a kitchen works. Standard baskets make every drop and every extra a size staff can learn. Tested on the same 4 weeks (per week, both stores):
+
+| Schedule | Thrown out | Customers short | Days out at lunch (of 56) | Fryer loads / store / day | Saving / yr at $1 |
+|---|---|---|---|---|---|
+| Today: 24 every hour | 693 | 53 | 20 | 10.0 | - |
+| **Baskets of 6** | **342** | **12** | 4 | 13.2 | **$18.2k** |
+| Baskets of 8 | 403 | 28 | 2 | 13.0 | $15.1k |
+| Any size | 266 | 14 | 1 | 14.0 | $22.2k |
+
+Baskets of 6 beat baskets of 8 on waste and on customers left short, for almost the same number of fryer loads; 8 forces bigger extras and coarser rounding. Compared with "any size", baskets of 6 give up about $4k a year for a process staff can follow. All plans use about 3 more fryer loads per store per day than today: that is the labour cost of cooking to demand. The standard is a setting on the owner page.
 
 ### After the switch: how forecasts keep learning
 
@@ -67,35 +81,37 @@ Once the kitchen follows this plan instead of 24 every hour, the sales file alon
 
 ### How it was tested
 
-- **Walk-forward backtest:** each of the last 4 weeks is planned using only the weeks before it (no peeking at the week being tested). The plan (with the running-low rule) and the current schedule are run through the same half-hour simulation, with the same demand and the same 90-minute hold. Sold-out hours in the test weeks get the typical demand learned from earlier weeks, so both schedules face the same, fair demand.
-- **Stress tests** (the same 4 weeks with demand scaled; sales as recorded, no sell-out correction; totals for both stores):
+- **Walk-forward backtest:** each of the last 4 weeks is planned using only the weeks before it (no peeking at the week being tested). The plan (with the "if low" rule) and the current schedule are run through the same half-hour simulation, with the same demand and the same 90-minute hold. Sold-out hours in the test weeks get the typical demand learned from earlier weeks, so both schedules face the same, fair demand.
+- **Stress tests** (the same 4 weeks with demand scaled; sales as recorded, no sell-out correction; totals for both stores, 4 weeks):
 
-  | Scenario | Old schedule: short / thrown out | Plan without running-low rule | Plan with rule |
+  | Scenario | Old schedule: short / thrown out | Plan (baskets of 6) without "if low" | Plan with "if low" |
   |---|---|---|---|
-  | Normal | 114 / 2,774 | 172 / 516 | 54 / 1,182 |
-  | Busy day +30% | 1,840 / 1,265 | 2,922 / 32 | 551 / 407 |
-  | Lunch rush +50% | 1,222 / 2,417 | 1,431 / 312 | 352 / 918 |
-  | Slow day -30% | 68 / 5,961 | 0 / 3,578 | 0 / 3,629 |
+  | Normal | 114 / 2,774 | 162 / 890 | 50 / 1,431 |
+  | Busy day +30% | 1,840 / 1,265 | 2,623 / 115 | 648 / 600 |
+  | Lunch rush +50% | 1,222 / 2,417 | 1,378 / 641 | 525 / 1,223 |
+  | Slow day -30% | 68 / 5,961 | 4 / 3,965 | 4 / 4,037 |
 
-  Without the running-low rule a lean plan runs short more than the old schedule; with it, it runs short far less in every scenario and still throws out less than half as much. The rule costs some waste on normal days, which is the price of not running out.
-- **Unit tests (29)** cover CSV parsing and validation, the Kaplan-Meier estimate, batching and drop times, the hold-time simulation (cooked + extra = sold + thrown out, nothing lost), the running-low rule, plans after the switch date, and that changing a test week's sales does not change the drops planned for it.
+  Without the "if low" rule a lean plan runs short more than the old schedule; with it, it runs short far less than the old schedule in every scenario and throws out less in every scenario (about half as much on normal and busy days). The rule costs some waste on normal days, which is the price of not running out.
+- **Unit tests (33)** cover CSV parsing and validation, the Kaplan-Meier estimate, batching and drop times, the hold-time simulation (cooked + extra = sold + thrown out, nothing lost), the "if low" rule, basket rounding and fryer capacity, plans after the switch date, and that changing a test week's sales does not change the drops planned for it.
 - **End to end:** loading a new export through the page (including different header capitalisation and omitted zero hours), a broken file (rejected with the line number, previous plan kept), a one-week file (warnings, no crash), and the print layout.
 
-### Results on the supplied data (last 4 weeks, per week)
+### Results on the supplied data (baskets of 6, last 4 weeks, per week)
 
 | | Current schedule | This plan |
 |---|---|---|
-| Pieces thrown out (both stores) | 693 | 287 |
-| Pieces short for customers | 53 | 14 |
-| Days out at lunch (of 56 store-days over 4 weeks) | 20 | 1 |
+| Pieces thrown out (both stores) | 693 | 342 |
+| Pieces short for customers | 53 | 12 |
+| Days out at lunch (of 56 store-days over 4 weeks) | 20 | 4 |
+| Fryer loads per store per day | 10 | 13.2 |
 
-About **400 fewer pieces thrown out a week (about 170 lb)**, roughly **$21k a year at an assumed $1 per piece** (about $14k to $35k across 50-75% coverage and $0.75-$1.50 per piece), with about three quarters fewer pieces short. Every plan is specific to the store, weekday and hour. The page recalculates all of this from whatever file is loaded.
+About **350 fewer pieces thrown out a week (about 147 lb)**, roughly **$18k a year at an assumed $1 per piece**, with about three quarters fewer pieces short. By store: Fishtown $3.9k, Northern Liberties $14.3k a year (Northern Liberties over-cooks most today). Every plan is specific to the store, weekday and hour, and the page recalculates all of this from whatever file is loaded and whatever settings are chosen.
 
 ## Assumptions
 
 - **Confirmed by the owner:** batches of up to 24 pieces, about 12 minutes to cook, cooked chicken held 90 minutes then thrown out, current schedule 24 pieces every hour from 11 AM to 8 PM, both stores.
 - **Estimated:** demand in hours that sold out; sales spread evenly within each half hour.
-- **Assumed:** next week looks like the last 8 weeks for the same weekday and hour; cost per piece $1.00 (editable); the kitchen follows the drop times and the running-low rule; 0.42 lb per piece (from the supplied waste file).
+- **Proposed by us (not confirmed by the owner):** baskets of 6 as the operating standard.
+- **Assumed:** next week looks like the last 8 weeks for the same weekday and hour; cost per piece $1.00 (editable); the kitchen follows the drop times and the "if low" rule; 0.42 lb per piece (from the supplied waste file).
 - The supplied "waste log" is exactly 240 cooked minus pieces sold on every day, so it is a calculation, not a record of what was thrown out. The tool does not need it.
 
 ## Limitations
