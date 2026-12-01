@@ -65,43 +65,95 @@ class CalculationTests(unittest.TestCase):
         self.assertEqual(p.sold_out_hours({11: 20, 12: 28, 13: 5}), {12})
         self.assertEqual(p.sold_out_hours({11: 10, 12: 10}), set())
 
-    def test_quantile(self):
-        self.assertEqual(p.quantile([1, 2, 3, 4, 5], 0.5), 3)
-        self.assertEqual(p.quantile([0, 10], 0.8), 8)
-        self.assertEqual(p.quantile([7], 0.9), 7)
+    def test_km_quantile_without_sellouts_is_the_plain_quantile(self):
+        obs = [(v, False) for v in (1, 2, 3, 4, 5)]
+        self.assertEqual(p.km_quantile(obs, 0.5), 3)
+        self.assertEqual(p.km_quantile(obs, 0.75), 4)
+        self.assertEqual(p.km_quantile([(7, False)], 0.9), 7)
+
+    def test_km_quantile_treats_sellouts_as_lower_bounds(self):
+        # Ignoring censoring, the median of 10, 20, 30 is 20. But 20 sold out,
+        # so demand that day was >= 20: half the probability mass sits above 20.
+        obs = [(10, False), (20, True), (30, False)]
+        self.assertEqual(p.km_quantile(obs, 0.5), 30)
+        # Sell-outs never pull the estimate below the uncensored answer.
+        clean = [(10, False), (20, False), (30, False)]
+        self.assertGreaterEqual(p.km_quantile(obs, 0.5), p.km_quantile(clean, 0.5))
+
+    def test_km_quantile_all_sold_out_returns_lower_bound(self):
+        self.assertEqual(p.km_quantile([(24, True), (20, True)], 0.75), 24)
 
     def test_simulate_fifo_and_hold_expiry(self):
         # 10 ready at 11:00, 4 sold 11-12. With a 60-min hold the other 6
         # expire at 12:00, so all 4 sold in 12-13 are short.
-        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 60), (6, 4, 1))
+        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 60), (6, 4, 1, True))
         # With 90 minutes they still cover 12:00-12:30 (2 pieces), then 4 expire.
-        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 90), (4, 2, 1))
+        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 90), (4, 2, 1, True))
         # With 120 minutes they cover the whole 12:00 hour.
-        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 120), (2, 0, 0))
+        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 120), (2, 0, 0, False))
 
     def test_simulate_conserves_pieces(self):
         cooks, demand = {11: 30, 12: 10, 13: 0}, {11: 12, 12: 25, 13: 9}
-        waste, short, _ = p.simulate(cooks, demand, 90)
+        waste, short, _, _ = p.simulate(cooks, demand, 90)
         self.assertAlmostEqual(sum(cooks.values()) - waste, sum(demand.values()) - short)
 
     def test_second_batch_is_ready_at_half_past(self):
         self.assertEqual(p.ready_slots(12, 40), [(24, 20), (25, 20)])
         self.assertEqual(p.ready_slots(12, 0), [])
 
-    def test_hourly_cooks_counts_expected_leftovers(self):
-        slots = {11: (12, 8), 12: (12, 8)}
-        self.assertEqual(p.hourly_cooks(slots, 60), {11: 12, 12: 12})
-        # 4 pieces expected left from 11:00 are still good at 12:00.
-        self.assertEqual(p.hourly_cooks(slots, 90), {11: 12, 12: 8})
+    def test_hourly_cooks_is_each_hours_target(self):
+        self.assertEqual(p.hourly_cooks({12: (30, 25), 11: (12, 8)}), {11: 12, 12: 30})
 
-    def test_sold_out_hours_are_raised_to_typical_demand(self):
+    def test_early_trigger_is_sales_during_cook_time(self):
+        self.assertEqual(p.early_trigger(30), 6)   # 30/hour * 12 min = 6
+        self.assertEqual(p.early_trigger(2), 1)
+
+    def test_demand_profile_flags_sellouts_from_the_fixed_schedule(self):
         sales = {
-            ("A", date(2026, 10, 5)): {11: 24, 12: 30},   # sold out at 11
+            ("A", date(2026, 10, 5)): {11: 24, 12: 30},   # sold out at 11 (24 cooked)
             ("A", date(2026, 10, 12)): {11: 10, 12: 10},
             ("A", date(2026, 10, 19)): {11: 14, 12: 10},
         }
         target, typical = p.demand_profile(sales, 0.5)[("A", 0)][11]
-        self.assertEqual(typical, 14)   # 24 is not lowered; 10 and 14 are clean
+        self.assertEqual(typical, 14)
+
+
+class DataQualityTests(unittest.TestCase):
+    def test_headers_are_case_insensitive(self):
+        text = "Date,Location,Hour,Fried_Chicken_Pieces_Sold\n2026-10-12,A,11:00,4\n"
+        self.assertEqual(p.load_sales(text), {("A", date(2026, 10, 12)): {11: 4}})
+
+    def test_warnings_for_short_history_and_gaps(self):
+        sales = {("A", date(2026, 10, 1)): {11: 1}, ("A", date(2026, 10, 3)): {11: 1}}
+        notes = " ".join(p.data_warnings(sales))
+        self.assertIn("only 3 days", notes)
+        self.assertIn("1 day(s) missing", notes)
+
+
+class BacktestTests(unittest.TestCase):
+    def test_no_leakage_test_week_does_not_change_its_own_plan(self):
+        """Changing sales inside the last test week must not change the plan
+        that week is scored against, only the score."""
+        base = {}
+        start = date(2026, 8, 3)
+        for d in range(35):
+            day = start + p.timedelta(days=d)
+            base[("A", day)] = {h: 10 for h in range(11, 21)}
+        spiked = {k: dict(v) for k, v in base.items()}
+        last_week = sorted(k for k in spiked)[-7:]
+        for k in last_week:
+            spiked[k] = {h: 20 for h in range(11, 21)}
+        a = p.backtest(base, 0.75, 90, test_weeks=1)["A"]
+        b = p.backtest(spiked, 0.75, 90, test_weeks=1)["A"]
+        self.assertEqual(a["plan_cooked"], b["plan_cooked"])
+        self.assertGreater(b["plan_short"], a["plan_short"])
+
+    def test_both_schedules_face_the_same_demand(self):
+        sales = {("A", date(2026, 8, 3) + p.timedelta(days=d)): {h: 10 for h in range(11, 22)}
+                 for d in range(28)}
+        r = p.backtest(sales, 0.75, 90, test_weeks=1)["A"]
+        self.assertEqual(r["plan_cooked"] - r["plan_waste"] + r["plan_short"], r["demand"])
+        self.assertEqual(r["base_cooked"] - r["base_waste"] + r["base_short"], r["demand"])
 
 
 class RealDataTests(unittest.TestCase):
@@ -120,7 +172,7 @@ class RealDataTests(unittest.TestCase):
             self.assertLessEqual(sum(day_sales.values()), 240)
 
     def test_plan_respects_batch_limit_and_covers_every_hour(self):
-        plan = p.build_plan(self.sales, 0.8, p.HOLD_MINUTES)
+        plan = p.build_plan(self.sales, p.SERVICE_LEVEL)
         self.assertEqual(set(plan), {"Fishtown", "Northern Liberties"})
         for days in plan.values():
             self.assertEqual(set(days), set(range(7)))
@@ -131,10 +183,12 @@ class RealDataTests(unittest.TestCase):
                     self.assertTrue(all(n <= p.MAX_BATCH for _, n in r["batches"]))
 
     def test_backtest_beats_fixed_schedule_on_waste(self):
-        results = p.backtest(self.sales, 0.8, p.HOLD_MINUTES)
+        results = p.backtest(self.sales, p.SERVICE_LEVEL, p.HOLD_MINUTES)
         for r in results.values():
-            self.assertEqual(r["days"], 14)
+            self.assertEqual(r["days"], 28)
             self.assertLess(r["plan_waste"], r["base_waste"])
+            self.assertLess(r["plan_short"], r["base_short"])
+            self.assertLess(r["plan_lunch_out_days"], r["base_lunch_out_days"])
 
 
 if __name__ == "__main__":

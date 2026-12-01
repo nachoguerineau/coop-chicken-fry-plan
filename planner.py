@@ -17,6 +17,7 @@ WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 MAX_BATCH = 24          # pieces per fryer batch (confirmed by the owner)
 COOK_MINUTES = 12       # drop this many minutes before the hour it is needed
 HOLD_MINUTES = 90       # max time under the heat lamp (confirmed by the owner)
+SERVICE_LEVEL = 0.75    # cover the hour's demand on 3 days out of 4 (see README)
 HISTORY_WEEKS = 8       # weeks of history used for the plan
 
 # Current fixed schedule: 24 pieces at the top of every hour, 11:00-20:00.
@@ -24,6 +25,7 @@ HISTORY_WEEKS = 8       # weeks of history used for the plan
 # baseline the new plan is compared against.
 BASELINE_HOURS = tuple(range(11, 21))
 BASELINE_BATCH = 24
+LUNCH_HOURS = (12, 13)
 
 
 class DataError(ValueError):
@@ -37,7 +39,8 @@ def load_sales(text):
     (POS exports often omit hours with no sales).
     """
     reader = csv.DictReader(io.StringIO(text.lstrip("﻿")))
-    columns = [c.strip() for c in (reader.fieldnames or [])]
+    reader.fieldnames = [c.strip().lower() for c in (reader.fieldnames or [])]
+    columns = reader.fieldnames
     missing = [c for c in REQUIRED_COLUMNS if c not in columns]
     if missing:
         raise DataError(
@@ -83,6 +86,24 @@ def load_sales(text):
     return dict(sales)
 
 
+def data_warnings(sales):
+    """Plain-language notes on gaps or thin history, per store."""
+    notes = []
+    for location in sorted({loc for loc, _ in sales}):
+        days = sorted(day for loc, day in sales if loc == location)
+        span = (days[-1] - days[0]).days + 1
+        if span < 7 * 4:
+            notes.append(f"{location}: only {span} days of history; the plan gets more reliable with 4+ weeks.")
+        if len(days) < span:
+            notes.append(f"{location}: {span - len(days)} day(s) missing between {days[0]} and {days[-1]}.")
+    last = max(day for _, day in sales)
+    stale = [loc for loc in sorted({loc for loc, _ in sales})
+             if max(day for l, day in sales if l == loc) < last]
+    if stale:
+        notes.append("No data for the latest week at: " + ", ".join(stale) + ".")
+    return notes
+
+
 def _parse_hour(value):
     """Accept '11:00', '11', '11:00:00'; return the hour as an int."""
     parts = value.split(":")
@@ -114,22 +135,35 @@ def recent_history(sales, weeks=HISTORY_WEEKS):
     return {key: v for key, v in sales.items() if key[1] >= first}
 
 
-def quantile(values, q):
-    """Linear-interpolated quantile of a non-empty list."""
-    ordered = sorted(values)
-    pos = (len(ordered) - 1) * q
-    low = math.floor(pos)
-    high = min(low + 1, len(ordered) - 1)
-    return ordered[low] + (ordered[high] - ordered[low]) * (pos - low)
+def km_quantile(observations, q):
+    """q-quantile of demand from (pieces_sold, sold_out) observations.
+
+    Kaplan-Meier estimate: a sold-out hour means demand was *at least* what
+    was sold, so it counts as a lower bound instead of a measurement. If the
+    quantile lies above every measured value (heavy selling out), the largest
+    observation is returned, which is still only a lower bound.
+    """
+    ordered = sorted(observations)
+    at_risk, survival = len(ordered), 1.0
+    i = 0
+    while i < len(ordered):
+        value = ordered[i][0]
+        tied = [censored for v, censored in ordered[i:] if v == value]
+        events = tied.count(False)
+        if events:
+            survival *= 1 - events / at_risk
+            if 1 - survival >= q - 1e-9:
+                return value
+        at_risk -= len(tied)
+        i += len(tied)
+    return ordered[-1][0]
 
 
 def demand_profile(sales, q):
     """{(location, weekday): {hour: (target, typical)}} from history.
 
-    target: the q-quantile of pieces sold in that slot (what to have ready).
-    typical: the median (expected sales, used to estimate leftovers).
-    Sold-out hours only show a lower bound on demand, so they are raised to
-    the median of non-sold-out days in the same slot.
+    target: pieces to have ready to cover the hour on q of days.
+    typical: median demand, used by the backtest to fill in sold-out hours.
     """
     observed = defaultdict(list)
     for (location, day), day_sales in sales.items():
@@ -139,10 +173,7 @@ def demand_profile(sales, q):
 
     profile = defaultdict(dict)
     for (location, weekday, hour), obs in observed.items():
-        clean = [s for s, censored in obs if not censored]
-        typical = quantile(clean, 0.5) if clean else max(s for s, _ in obs)
-        values = [max(s, typical) if censored else s for s, censored in obs]
-        profile[(location, weekday)][hour] = (quantile(values, q), quantile(values, 0.5))
+        profile[(location, weekday)][hour] = (km_quantile(obs, q), km_quantile(obs, 0.5))
     return dict(profile)
 
 
@@ -170,9 +201,9 @@ def simulate(cooks, demand, hold_minutes):
     """Run one store-day in half-hour steps, demand split evenly per half hour.
 
     cooks/demand: {hour: pieces}. A piece is discarded `hold_minutes` after
-    it is ready. Returns (waste, shortfall, short_hours).
+    it is ready. Returns (waste, shortfall, short_hours, ran_short_at_lunch).
     """
-    lots, waste, short, short_hours = [], 0.0, 0.0, 0
+    lots, waste, short, short_hours, lunch_out = [], 0.0, 0.0, 0, False
     for hour in sorted(set(cooks) | set(demand)):
         ready = ready_slots(hour, cooks.get(hour, 0))
         hour_short = 0.0
@@ -183,23 +214,20 @@ def simulate(cooks, demand, hold_minutes):
             hour_short += unmet
         short += hour_short
         short_hours += hour_short > 0
+        lunch_out |= hour in LUNCH_HOURS and hour_short > 0
     waste += sum(n for _, n in lots)
-    return waste, short, short_hours
+    return waste, short, short_hours, lunch_out
 
 
-def hourly_cooks(slots, hold_minutes):
-    """Pieces to cook per hour for one store-day: top up to the hour's target,
-    counting chicken expected to still be good from earlier hours."""
-    cooks, lots = {}, []
-    for hour in sorted(slots):
-        target, typical = slots[hour]
-        usable = [[s, n] for s, n in lots if s > hour * 2 - hold_minutes // 30]
-        cooks[hour] = max(0, math.ceil(target - sum(n for _, n in usable)))
-        ready = ready_slots(hour, cooks[hour])
-        for slot in (hour * 2, hour * 2 + 1):
-            lots += [[s, n] for s, n in ready if s == slot]
-            lots, _, _ = serve(lots, slot, typical / 2, hold_minutes)
-    return cooks
+def hourly_cooks(slots):
+    """Pieces to cook per hour for one store-day: the hour's target.
+
+    Leftovers are deliberately not netted off: busy days tend to be busy all
+    day, so the buffer cooked for one hour is usually sold, not carried over.
+    (Netting off expected leftovers was tested and ran short more often than
+    the current schedule.)
+    """
+    return {hour: target for hour, (target, _) in sorted(slots.items())}
 
 
 def split_batches(pieces):
@@ -218,53 +246,76 @@ def drop_time(hour, batch_index, batch_count):
     return f"{minutes // 60}:{minutes % 60:02d}"
 
 
-def build_plan(sales, q, hold_minutes):
-    """{location: {weekday: [{'hour', 'pieces', 'batches': [(time, pieces)]}]}}."""
+def early_trigger(hour_target):
+    """Pieces that sell while a batch cooks: if the warmer drops below this
+    before the next drop time, drop now so it does not run empty."""
+    return max(1, math.ceil(hour_target * COOK_MINUTES / 60))
+
+
+def build_plan(sales, q):
+    """{location: {weekday: [{'hour', 'pieces', 'drop_early_below', 'batches': [(time, pieces)]}]}}."""
     plan = defaultdict(dict)
     for (location, weekday), slots in sorted(demand_profile(recent_history(sales), q).items()):
         rows = []
-        for hour, pieces in hourly_cooks(slots, hold_minutes).items():
+        for hour, pieces in hourly_cooks(slots).items():
             batches = split_batches(pieces)
             rows.append({
                 "hour": hour,
                 "pieces": pieces,
+                "drop_early_below": early_trigger(slots[hour][0]),
                 "batches": [(drop_time(hour, i, len(batches)), n) for i, n in enumerate(batches)],
             })
         plan[location][weekday] = rows
     return dict(plan)
 
 
-def backtest(sales, q, hold_minutes, test_days=14):
-    """Plan from earlier data, score it on the last `test_days` days.
+def baseline_cooks(hours):
+    """The current fixed schedule for one store-day."""
+    return {h: (BASELINE_BATCH if h in BASELINE_HOURS else 0) for h in hours}
 
-    Returns per-location totals for the plan and the current fixed schedule
-    (24/hour 11:00-20:00, held until close, which is what the waste log shows:
-    discarded = 240 - sold). Sold-out hours in the test period understate
-    demand, so plan shortfalls are a lower bound.
+
+def backtest(sales, q, hold_minutes, test_weeks=4):
+    """Walk-forward test: each of the last `test_weeks` weeks is planned using
+    only the data before it, then the plan and the current schedule are run
+    through the same simulation against the same demand.
+
+    Demand is pieces sold, except hours that sold out under the current
+    schedule, where demand is raised to the typical (median) demand learned
+    from the earlier weeks. That keeps both schedules on equal terms without
+    using the test week to set its own plan.
     """
     last = max(day for _, day in sales)
-    split = last - timedelta(days=test_days - 1)
-    train = {k: v for k, v in sales.items() if k[1] < split}
-    test = {k: v for k, v in sales.items() if k[1] >= split}
-    if len({d for _, d in train}) < 7 or not test:
-        raise DataError(f"Need at least {test_days + 7} days of data to test the plan.")
-    profile = demand_profile(recent_history(train), q)
-
-    keys = ("days", "sold", "plan_cooked", "plan_waste", "plan_short", "plan_short_hours",
-            "base_cooked", "base_waste", "base_soldout_days")
+    first = min(day for _, day in sales)
+    keys = ("days", "demand", "plan_cooked", "plan_waste", "plan_short", "plan_short_hours",
+            "plan_lunch_out_days", "base_cooked", "base_waste", "base_short",
+            "base_short_hours", "base_lunch_out_days")
     results = defaultdict(lambda: dict.fromkeys(keys, 0))
-    for (location, day), day_sales in test.items():
-        r = results[location]
-        cooks = hourly_cooks(profile.get((location, day.weekday()), {}), hold_minutes)
-        waste, short, short_hours = simulate(cooks, day_sales, hold_minutes)
-        base_cooked = BASELINE_BATCH * len(BASELINE_HOURS)
-        r["days"] += 1
-        r["sold"] += sum(day_sales.values())
-        r["plan_cooked"] += sum(cooks.values())
-        r["plan_waste"] += waste
-        r["plan_short"] += short
-        r["plan_short_hours"] += short_hours
-        r["base_cooked"] += base_cooked
-        r["base_waste"] += base_cooked - sum(day_sales.values())
-        r["base_soldout_days"] += bool(sold_out_hours(day_sales) & {12, 13})
+    for week in range(test_weeks, 0, -1):
+        start = last - timedelta(days=7 * week - 1)
+        train = {k: v for k, v in sales.items() if k[1] < start}
+        if (start - first).days < 14:
+            continue
+        profile = demand_profile(recent_history(train), q)
+        for (location, day), day_sales in sales.items():
+            if not start <= day < start + timedelta(days=7):
+                continue
+            slots = profile.get((location, day.weekday()))
+            if not slots:
+                continue
+            out = sold_out_hours(day_sales)
+            demand = {h: max(s, slots[h][1]) if h in out and h in slots else s
+                      for h, s in day_sales.items()}
+            r = results[location]
+            r["days"] += 1
+            r["demand"] += sum(demand.values())
+            for name, cooks in (("plan", hourly_cooks(slots)),
+                                ("base", baseline_cooks(day_sales))):
+                waste, short, short_hours, lunch_out = simulate(cooks, demand, hold_minutes)
+                r[name + "_cooked"] += sum(cooks.values())
+                r[name + "_waste"] += waste
+                r[name + "_short"] += short
+                r[name + "_short_hours"] += short_hours
+                r[name + "_lunch_out_days"] += lunch_out
+    if not results:
+        raise DataError("Need at least three weeks of data to test the plan.")
     return dict(results)
