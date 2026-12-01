@@ -187,6 +187,37 @@ class PlanStartTests(unittest.TestCase):
         self.assertEqual(r["days"], 7)
 
 
+class NewExportTests(unittest.TestCase):
+    """Synthetic data only: a new export must change the plan through the same
+    path the app uses (CSV text -> load_sales -> build_plan)."""
+
+    @staticmethod
+    def export(lunch, weeks=6):
+        start = date(2026, 9, 7)  # a Monday
+        rows = []
+        for d in range(7 * weeks):
+            day = start + p.timedelta(days=d)
+            for loc in ("Store A", "Store B"):
+                for hour in range(11, 22):
+                    sold = lunch if hour in (12, 13) else 8
+                    rows.append((day.isoformat(), loc, f"{hour}:00", sold))
+        return csv_rows(rows)
+
+    def test_busier_lunch_in_new_export_raises_lunch_drops(self):
+        quiet = p.build_plan(p.load_sales(self.export(lunch=12)), p.SERVICE_LEVEL)
+        busy = p.build_plan(p.load_sales(self.export(lunch=30)), p.SERVICE_LEVEL)
+        noon = lambda plan: next(r["pieces"] for r in plan["Store A"][0] if r["hour"] == 12)
+        three = lambda plan: next(r["pieces"] for r in plan["Store A"][0] if r["hour"] == 15)
+        self.assertEqual(noon(quiet), 12)
+        self.assertEqual(noon(busy), 30)
+        self.assertEqual(three(quiet), three(busy))   # only the changed hours move
+        self.assertTrue(all(n % p.BATCH_STEP == 0 for r in busy["Store A"][0] for _, n in r["batches"]))
+
+    def test_new_stores_in_export_appear_in_plan(self):
+        plan = p.build_plan(p.load_sales(self.export(lunch=12)), p.SERVICE_LEVEL)
+        self.assertEqual(sorted(plan), ["Store A", "Store B"])
+
+
 class DataQualityTests(unittest.TestCase):
     def test_headers_are_case_insensitive(self):
         text = "Date,Location,Hour,Fried_Chicken_Pieces_Sold\n2026-10-12,A,11:00,4\n"

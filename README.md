@@ -92,7 +92,7 @@ Once the kitchen follows this plan instead of 24 every hour, the sales file alon
   | Slow day -30% | 68 / 5,961 | 4 / 3,965 | 4 / 4,037 |
 
   Without the "if low" rule a lean plan runs short more than the old schedule; with it, it runs short far less than the old schedule in every scenario and throws out less in every scenario (about half as much on normal and busy days). The rule costs some waste on normal days, which is the price of not running out.
-- **Unit tests (33)** cover CSV parsing and validation, the Kaplan-Meier estimate, batching and drop times, the hold-time simulation (cooked + extra = sold + thrown out, nothing lost), the "if low" rule, basket rounding and fryer capacity, plans after the switch date, and that changing a test week's sales does not change the drops planned for it.
+- **Unit tests (35)** cover CSV parsing and validation, the Kaplan-Meier estimate, batching and drop times, the hold-time simulation (cooked + extra = sold + thrown out, nothing lost), the "if low" rule, basket rounding and fryer capacity, plans after the switch date, that a new export (synthetic) changes the plan only where demand changed, and that changing a test week's sales does not change the drops planned for it.
 - **End to end:** loading a new export through the page (including different header capitalisation and omitted zero hours), a broken file (rejected with the line number, previous plan kept), a one-week file (warnings, no crash), and the print layout.
 
 ### Results on the supplied data (baskets of 6, last 4 weeks, per week)
