@@ -1,0 +1,32 @@
+# Customer datasets (supplied privately; never committed)
+data/
+*.csv
+!tests/fixtures/*.csv
+
+# Inbox work, customer communications, session id
+inbox/
+session_id*
+*.session
+
+# Private notes, AI transcripts and export tooling
+NOTES_PRIVATE.md
+transcripts/
+export_transcripts.py
+
+# Credentials
+.env
+.env.*
+*.pem
+*.key
+
+# Python / OS / editor temp files
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+.DS_Store
+*.swp
+*.tmp
+*.log
