@@ -86,15 +86,15 @@ class CalculationTests(unittest.TestCase):
     def test_simulate_fifo_and_hold_expiry(self):
         # 10 ready at 11:00, 4 sold 11-12. With a 60-min hold the other 6
         # expire at 12:00, so all 4 sold in 12-13 are short.
-        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 60), (6, 4, 1, True))
+        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 60), (6, 4, 1, True, 0))
         # With 90 minutes they still cover 12:00-12:30 (2 pieces), then 4 expire.
-        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 90), (4, 2, 1, True))
+        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 90), (4, 2, 1, True, 0))
         # With 120 minutes they cover the whole 12:00 hour.
-        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 120), (2, 0, 0, False))
+        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 120), (2, 0, 0, False, 0))
 
     def test_simulate_conserves_pieces(self):
         cooks, demand = {11: 30, 12: 10, 13: 0}, {11: 12, 12: 25, 13: 9}
-        waste, short, _, _ = p.simulate(cooks, demand, 90)
+        waste, short, _, _, _ = p.simulate(cooks, demand, 90)
         self.assertAlmostEqual(sum(cooks.values()) - waste, sum(demand.values()) - short)
 
     def test_second_batch_is_ready_at_half_past(self):
@@ -104,9 +104,19 @@ class CalculationTests(unittest.TestCase):
     def test_hourly_cooks_is_each_hours_target(self):
         self.assertEqual(p.hourly_cooks({12: (30, 25), 11: (12, 8)}), {11: 12, 12: 30})
 
-    def test_early_trigger_is_sales_during_cook_time(self):
-        self.assertEqual(p.early_trigger(30), 6)   # 30/hour * 12 min = 6
-        self.assertEqual(p.early_trigger(2), 1)
+    def test_top_up_rule_sizes(self):
+        # 30/hour: 6 sell during a 12-minute cook; extra is a quarter hour's sales.
+        self.assertEqual(p.top_up_rule({12: (30, 25), 21: (2, 1)}), {12: (6, 8), 21: (1, 2)})
+
+    def test_extra_batch_rule_covers_a_spike(self):
+        cooks, spike = {11: 10, 12: 10}, {11: 20, 12: 10}
+        without = p.simulate(cooks, spike, 90)
+        with_rule = p.simulate(cooks, spike, 90, {11: (2, 6), 12: (2, 6)})
+        self.assertLess(with_rule[1], without[1])
+        self.assertGreater(with_rule[4], 0)
+        # Conservation still holds with extra batches.
+        waste, short, _, _, extra = with_rule
+        self.assertAlmostEqual(sum(cooks.values()) + extra - waste, sum(spike.values()) - short)
 
     def test_demand_profile_flags_sellouts_from_the_fixed_schedule(self):
         sales = {
@@ -116,6 +126,35 @@ class CalculationTests(unittest.TestCase):
         }
         target, typical = p.demand_profile(sales, 0.5)[("A", 0)][11]
         self.assertEqual(typical, 14)
+
+
+class PlanStartTests(unittest.TestCase):
+    """Once the kitchen follows the plan, sell-outs must be judged against the
+    plan it was given, not the old 24-per-hour schedule."""
+
+    def setUp(self):
+        start = date(2026, 8, 3)  # a Monday
+        self.sales = {("A", start + p.timedelta(days=d)): {11: 10, 12: 20, 13: 10}
+                      for d in range(35)}
+        self.plan_start = start + p.timedelta(days=28)
+
+    def test_old_schedule_sees_no_sellout(self):
+        flags = p.sell_outs(self.sales, 0.75)
+        self.assertFalse(any(flags.values()))
+
+    def test_plan_weeks_flag_hours_where_the_plan_ran_out(self):
+        # Plan for week 5 cooks exactly 10/20/10; selling all of it is a sell-out.
+        flags = p.sell_outs(self.sales, 0.75, self.plan_start)
+        plan_week = [k for k in flags if k[1] >= self.plan_start]
+        self.assertEqual(len(plan_week), 7)
+        self.assertTrue(all(13 in flags[k] for k in plan_week))
+        self.assertTrue(all(not flags[k] for k in flags if k[1] < self.plan_start))
+
+    def test_plan_start_reaches_build_plan_and_backtest(self):
+        plan = p.build_plan(self.sales, 0.75, self.plan_start)
+        self.assertEqual([r["pieces"] for r in plan["A"][0]], [10, 20, 10])
+        r = p.backtest(self.sales, 0.75, 90, test_weeks=1, plan_start=self.plan_start)["A"]
+        self.assertEqual(r["days"], 7)
 
 
 class DataQualityTests(unittest.TestCase):
@@ -145,14 +184,15 @@ class BacktestTests(unittest.TestCase):
             spiked[k] = {h: 20 for h in range(11, 21)}
         a = p.backtest(base, 0.75, 90, test_weeks=1)["A"]
         b = p.backtest(spiked, 0.75, 90, test_weeks=1)["A"]
-        self.assertEqual(a["plan_cooked"], b["plan_cooked"])
+        # Scheduled drops are fixed in advance; only reactive extra batches may differ.
+        self.assertEqual(a["plan_cooked"] - a["plan_extra"], b["plan_cooked"] - b["plan_extra"])
         self.assertGreater(b["plan_short"], a["plan_short"])
 
     def test_both_schedules_face_the_same_demand(self):
         sales = {("A", date(2026, 8, 3) + p.timedelta(days=d)): {h: 10 for h in range(11, 22)}
                  for d in range(28)}
         r = p.backtest(sales, 0.75, 90, test_weeks=1)["A"]
-        self.assertEqual(r["plan_cooked"] - r["plan_waste"] + r["plan_short"], r["demand"])
+        self.assertAlmostEqual(r["plan_cooked"] - r["plan_waste"] + r["plan_short"], r["demand"])
         self.assertEqual(r["base_cooked"] - r["base_waste"] + r["base_short"], r["demand"])
 
 

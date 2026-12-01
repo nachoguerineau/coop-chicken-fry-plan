@@ -7,7 +7,7 @@ Then open http://127.0.0.1:8765
 import argparse
 import html
 import sys
-from datetime import timedelta
+from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
@@ -19,7 +19,7 @@ DEFAULT_COST = 1.00        # ASSUMED $ per piece (raw chicken, breading, oil)
 LBS_PER_PIECE = 0.42       # from the supplied waste file (lbs / pieces)
 MAX_UPLOAD_BYTES = 5_000_000
 
-state = {"sales": None, "source": None, "error": None}
+state = {"sales": None, "source": None, "error": None, "plan_start": None}
 
 
 def load(text, source):
@@ -45,6 +45,13 @@ def as_money(value, default):
         return default
 
 
+def as_date(value):
+    try:
+        return date.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def clock(hhmm):
     """'13:48' -> '1:48 PM'."""
     hour, minute = map(int, hhmm.split(":"))
@@ -63,7 +70,10 @@ def render(query):
         parts.append(f'<p class="warn">{html.escape(note)}</p>')
 
     cost = as_money(query.get("cost"), DEFAULT_COST)
-    plan = planner.build_plan(sales, planner.SERVICE_LEVEL)
+    if "plan_start" in query:
+        state["plan_start"] = as_date(query["plan_start"])
+    plan_start = state["plan_start"]
+    plan = planner.build_plan(sales, planner.SERVICE_LEVEL, plan_start)
     stores = sorted(plan)
     store = query.get("store") if query.get("store") in plan else stores[0]
     last_day = max(day for _, day in sales)
@@ -84,19 +94,20 @@ def render(query):
     total = sum(r["pieces"] for r in rows)
     parts.append(f"<h2>{html.escape(store)} &middot; {planner.WEEKDAYS[day]} &middot; {total} pieces</h2>")
     parts.append('<table class="plan"><tr><th>Drop at</th><th>Pieces</th>'
-                 "<th>Drop early if warmer has fewer than</th></tr>")
+                 "<th>Running low? If fewer than&hellip;</th><th>&hellip;fry extra now</th></tr>")
     for r in rows:
         for time, pieces in r["batches"]:
             parts.append(f'<tr><td>{clock(time)}</td><td class="big">{pieces}</td>'
-                         f'<td>{r["drop_early_below"]}</td></tr>')
+                         f'<td>{r["low_mark"]} left</td><td>{r["extra"]}</td></tr>')
     parts.append("</table>")
     parts.append(
         '<ul class="rules">'
         f"<li>Fry each batch at the time shown. Max {planner.MAX_BATCH} pieces, about {planner.COOK_MINUTES} minutes.</li>"
-        "<li>Warmer running low before the next drop time? If it has fewer pieces than the last column, drop now.</li>"
+        "<li>Busier than usual? If the warmer has fewer pieces left than shown, fry the extra pieces right away "
+        "(once per half hour), then keep to the drop times.</li>"
         f"<li>Throw out chicken {planner.HOLD_MINUTES} minutes after it comes out of the fryer.</li></ul>"
         '<button onclick="window.print()">Print this sheet</button>')
-    parts.append(owner_section(sales, cost, store, day))
+    parts.append(owner_section(sales, cost, store, day, plan_start))
     return "".join(parts) + PAGE_FOOT
 
 
@@ -105,10 +116,10 @@ def totals(results):
     return {k: sum(r[k] for r in results.values()) for k in keys}
 
 
-def owner_section(sales, cost, store, day):
+def owner_section(sales, cost, store, day, plan_start):
     """Plan vs current schedule on the same simulated weeks, plus sensitivity."""
     try:
-        results = planner.backtest(sales, planner.SERVICE_LEVEL, planner.HOLD_MINUTES)
+        results = planner.backtest(sales, planner.SERVICE_LEVEL, planner.HOLD_MINUTES, plan_start=plan_start)
     except planner.DataError as exc:
         return f'<section class="owner"><h2>For the owner</h2><p>{html.escape(str(exc))}</p></section>'
 
@@ -129,8 +140,8 @@ def owner_section(sales, cost, store, day):
     short_cut = 1 - t["plan_short"] / t["base_short"] if t["base_short"] else 0
 
     sens = []
-    for q in (0.65, planner.SERVICE_LEVEL, 0.85):
-        s = totals(planner.backtest(sales, q, planner.HOLD_MINUTES))
+    for q in (0.5, planner.SERVICE_LEVEL, 0.75):
+        s = totals(planner.backtest(sales, q, planner.HOLD_MINUTES, plan_start=plan_start))
         s_saved = (s["base_waste"] - s["plan_waste"]) / weeks
         mark = " (used)" if q == planner.SERVICE_LEVEL else ""
         sens.append(f"<tr><td>{q:.0%}{mark}</td><td>{s_saved:.0f}</td>"
@@ -150,7 +161,12 @@ worth <b>${saved * cost:,.0f} a week / ${saved * cost * 52:,.0f} a year</b> at $
 and <b>{short_cut:.0%} fewer pieces short</b> for customers.</p>
 <form method="get" action="/">
 <input type="hidden" name="store" value="{html.escape(store)}"><input type="hidden" name="day" value="{day}">
-<label>Cost per piece $ <input name="cost" value="{cost:.2f}" size="5"></label> <button>Update</button></form>
+<label>Cost per piece $ <input name="cost" value="{cost:.2f}" size="5"></label>
+<label>Kitchen started using this plan on <input type="date" name="plan_start" value="{plan_start or ''}"></label>
+<button>Update</button></form>
+<p class="note">Set the start date once the kitchen follows this plan. Sales only show when chicken ran out if we know
+what was cooked, so from that date the tool judges sell-outs against the plan it gave the kitchen, not the old 24-per-hour schedule.
+Leave it empty while the kitchen is still on the old schedule.</p>
 <h3>How sure is this?</h3>
 <table><tr><th>Coverage</th><th>Pieces saved / week</th><th>Short / week (plan vs now)</th>
 <th>Days out at lunch (plan vs now)</th><th>$/yr at $0.75</th><th>$/yr at $1.00</th><th>$/yr at $1.50</th></tr>
@@ -158,11 +174,12 @@ and <b>{short_cut:.0%} fewer pieces short</b> for customers.</p>
 <h3>Facts and assumptions</h3>
 <ul class="note">
 <li><b>From your data:</b> pieces sold per store, day and hour ({min(d for _, d in sales)} to {max(d for _, d in sales)}).</li>
+<li><b>Kitchen schedule:</b> {"old 24-per-hour schedule throughout" if not plan_start else f"old schedule until {plan_start}, this plan from then on"}.</li>
 <li><b>Confirmed by you:</b> batches up to {planner.MAX_BATCH} pieces, about {planner.COOK_MINUTES} minutes to cook,
 {planner.HOLD_MINUTES}-minute hold, current schedule 24 pieces every hour 11 AM-8 PM.</li>
 <li><b>Estimated:</b> demand in hours that sold out (sales only show a minimum there); sales spread evenly within each half hour.</li>
 <li><b>Assumed:</b> cost per piece (change it above); next week looks like the last {planner.HISTORY_WEEKS} weeks for the same weekday.
-Lost sales are counted in pieces, not dollars (no menu prices in the data). The "drop early" rule is not credited in these numbers.</li>
+Lost sales are counted in pieces, not dollars (no menu prices in the data). The kitchen follows the drop times and the extra-batch rule.</li>
 </ul></section>"""
 
 
@@ -237,6 +254,8 @@ def main():
     parser = argparse.ArgumentParser(description="Coop Chicken hourly fry plan")
     parser.add_argument("--data", type=Path, help="Toast hourly sales CSV to load at start")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--plan-start", type=date.fromisoformat, metavar="YYYY-MM-DD",
+                        help="date the kitchen started following this plan (default: still on the old schedule)")
     args = parser.parse_args()
     if args.data:
         if not args.data.is_file():
@@ -244,6 +263,7 @@ def main():
         load(args.data.read_text(encoding="utf-8"), args.data.name)
         if state["error"]:
             sys.exit(state["error"])
+    state["plan_start"] = args.plan_start
     server = ThreadingHTTPServer((HOST, args.port), Handler)
     print(f"Coop Chicken fry plan running at http://{HOST}:{args.port}  (Ctrl+C to stop)")
     try:

@@ -35,53 +35,69 @@ The tests that use the real dataset run only if the file is at `data/coop_chicke
 
 **Kitchen view (top of the page)**
 - A tab for each store and each weekday. It opens on the day after the last date in the data (for the supplied data: Monday).
-- One row per drop: **drop time, pieces (big), and "drop early if the warmer has fewer than N"**.
+- One row per drop: **drop time, pieces (big)**, and a running-low rule: **"if fewer than N left, fry M extra now"**.
   Drop times are 12 minutes before the chicken is needed. Busy hours are split into two drops of at most 24.
-- Three rules: fry at the time shown; if the warmer falls below the number in the last column, drop the next batch now; throw out chicken 90 minutes after it comes out of the fryer.
+- Three rules: fry at the time shown; if the warmer runs low on a busy day, fry the extra pieces right away (at most once per half hour); throw out chicken 90 minutes after it comes out of the fryer.
 - **Print this sheet** prints only the drop table for the fry station.
 
 **Owner view (further down)**
 - The plan and the current schedule compared on the same simulated weeks: pieces cooked, thrown out, customers left short, hours that ran short, and days that ran out at lunch.
 - Savings in pieces, pounds and dollars (cost per piece is editable), a sensitivity table, and a list of which inputs are facts and which are assumptions.
+- **"Kitchen started using this plan on"**: set this date once the kitchen switches (or start with `--plan-start YYYY-MM-DD`). See "After the switch" below.
 
 **Loading next week's export:** use "Load new Toast hourly export" at the top. The file is checked first; if something is wrong (missing column, bad value, duplicate row) the page says exactly what and on which line, and keeps the previous plan. Column names are not case sensitive, extra columns are ignored, and hours with no sales may be left out of the file.
 
 ## How the plan is made
 
-1. **Data:** pieces sold per store, date and hour. The last 8 weeks are used.
-2. **Sell-outs:** under the old schedule, the running stock is rebuilt (24 pieces at the top of each hour, 11 AM to 8 PM). An hour that ended with nothing left sold out, so its sales are only a minimum for real demand.
-3. **Demand per hour:** for each store, weekday and hour, the plan takes the 75th percentile of demand: enough to cover the hour on about 3 days out of 4. Sold-out hours are handled with a Kaplan-Meier estimate, the standard method for "at least this many" data, so they push the estimate up instead of being treated as low-demand days.
-4. **Why 75%:** running short loses a sale (the margin, assumed around $3 a piece); over-cooking wastes a piece (the cost, assumed around $1). The best coverage level for that trade-off is roughly margin / (margin + cost), about 0.75. The sensitivity table shows 65% and 85% too.
-5. **Drops:** each hour's pieces are cooked in batches of at most 24, dropped 12 minutes before they are needed (a second batch is ready at half past). Leftovers carry into the next hour until they reach 90 minutes.
-6. **Drop early trigger:** the pieces that typically sell during the 12-minute cook. If the warmer has fewer than that before the next drop, dropping now avoids running empty.
+1. **Data:** pieces sold per store, date and hour. The last 8 weeks are used, separately for each store, weekday and hour.
+2. **Sell-outs:** sales in an hour that ran out only show a minimum for real demand. Under the old schedule the running stock is rebuilt (24 pieces at the top of each hour, 11 AM to 8 PM) to find those hours.
+3. **Demand per hour:** the 60th percentile of demand for that store, weekday and hour (a slightly busier than typical hour). Sold-out hours are handled with a Kaplan-Meier estimate, the standard method for "at least this many" data, so they push the estimate up instead of being read as quiet hours.
+4. **Drops:** each hour's pieces are fried in batches of at most 24, dropped 12 minutes before they are needed (a second batch is ready at half past). Leftovers are sold first and thrown out at 90 minutes.
+5. **Running-low rule (covers spikes):** N = what sells during one 12-minute cook; M = about a quarter hour's sales. If the warmer has fewer than N pieces, the kitchen fries M extra straight away. This is what lets the base plan be lean: on a normal day it rarely fires, on a busy day it adds chicken before the warmer is empty.
+6. **Why 60%:** tested from 50% to 85% with the running-low rule in place. Going higher saves few short pieces for a lot more waste; going lower wastes less but leaves more customers waiting. 60% is a judgement call between the two, since running out at lunch is the owner's other main complaint. The owner view shows 50% and 75% alongside.
+
+### After the switch: how forecasts keep learning
+
+Once the kitchen follows this plan instead of 24 every hour, the sales file alone no longer says when the warmer ran empty. Set **"Kitchen started using this plan on"** to the switch date: for every week from that date, the tool rebuilds the plan it gave the kitchen that week (using only the data before it) and judges sell-outs against that plan, not the old schedule. Hours that sold everything the plan supplied are treated as "demand was at least this much", so the next plan goes up instead of copying a capped number.
 
 ### How it was tested
 
-- **Walk-forward backtest:** each of the last 4 weeks is planned using only the weeks before it (no peeking at the week being tested), then both the plan and the current schedule are run through the same half-hour simulation, with the same demand and the same 90-minute hold. Sold-out hours in the test weeks get the typical demand learned from the earlier weeks, so both schedules are scored against the same, fair demand.
-- **Unit tests** cover CSV parsing and validation, the Kaplan-Meier estimate, batching, drop times, the hold-time simulation (including that cooked = sold + thrown out + nothing missing), and that changing a test week's sales does not change that week's plan.
+- **Walk-forward backtest:** each of the last 4 weeks is planned using only the weeks before it (no peeking at the week being tested). The plan (with the running-low rule) and the current schedule are run through the same half-hour simulation, with the same demand and the same 90-minute hold. Sold-out hours in the test weeks get the typical demand learned from earlier weeks, so both schedules face the same, fair demand.
+- **Stress tests** (the same 4 weeks with demand scaled; sales as recorded, no sell-out correction; totals for both stores):
 
-### Results on the supplied data (last 4 weeks, per week, both stores)
+  | Scenario | Old schedule: short / thrown out | Plan without running-low rule | Plan with rule |
+  |---|---|---|---|
+  | Normal | 114 / 2,774 | 172 / 516 | 54 / 1,182 |
+  | Busy day +30% | 1,840 / 1,265 | 2,922 / 32 | 551 / 407 |
+  | Lunch rush +50% | 1,222 / 2,417 | 1,431 / 312 | 352 / 918 |
+  | Slow day -30% | 68 / 5,961 | 0 / 3,578 | 0 / 3,629 |
+
+  Without the running-low rule a lean plan runs short more than the old schedule; with it, it runs short far less in every scenario and still throws out less than half as much. The rule costs some waste on normal days, which is the price of not running out.
+- **Unit tests (29)** cover CSV parsing and validation, the Kaplan-Meier estimate, batching and drop times, the hold-time simulation (cooked + extra = sold + thrown out, nothing lost), the running-low rule, plans after the switch date, and that changing a test week's sales does not change the drops planned for it.
+- **End to end:** loading a new export through the page (including different header capitalisation and omitted zero hours), a broken file (rejected with the line number, previous plan kept), a one-week file (warnings, no crash), and the print layout.
+
+### Results on the supplied data (last 4 weeks, per week)
 
 | | Current schedule | This plan |
 |---|---|---|
-| Pieces thrown out | 693 | 195 |
-| Pieces short for customers | 53 | 23 |
-| Days out at lunch (of 56 store-days) | 20 | 6 |
+| Pieces thrown out (both stores) | 693 | 287 |
+| Pieces short for customers | 53 | 14 |
+| Days out at lunch (of 56 store-days over 4 weeks) | 20 | 1 |
 
-About **500 fewer pieces thrown out a week (about 210 lb)**, roughly **$26k a year at an assumed $1 per piece** (range $13k to $43k across 65-85% coverage and $0.75-$1.50 per piece), while running short less often. The page recalculates all of this from whatever file is loaded.
+About **400 fewer pieces thrown out a week (about 170 lb)**, roughly **$21k a year at an assumed $1 per piece** (about $14k to $35k across 50-75% coverage and $0.75-$1.50 per piece), with about three quarters fewer pieces short. Every plan is specific to the store, weekday and hour. The page recalculates all of this from whatever file is loaded.
 
 ## Assumptions
 
 - **Confirmed by the owner:** batches of up to 24 pieces, about 12 minutes to cook, cooked chicken held 90 minutes then thrown out, current schedule 24 pieces every hour from 11 AM to 8 PM, both stores.
 - **Estimated:** demand in hours that sold out; sales spread evenly within each half hour.
-- **Assumed:** next week looks like the last 8 weeks for the same weekday and hour; cost per piece $1.00 (editable); the 75% coverage level relies on a lost sale being worth roughly three times a wasted piece; 0.42 lb per piece (from the supplied waste file).
+- **Assumed:** next week looks like the last 8 weeks for the same weekday and hour; cost per piece $1.00 (editable); the kitchen follows the drop times and the running-low rule; 0.42 lb per piece (from the supplied waste file).
 - The supplied "waste log" is exactly 240 cooked minus pieces sold on every day, so it is a calculation, not a record of what was thrown out. The tool does not need it.
 
 ## Limitations
 
-- **Sell-out detection assumes the old 24-per-hour schedule.** Once the kitchen follows this plan, the sales export alone no longer shows when the warmer ran empty. Next step: record actual drops (or "ran out at" times) and feed those in.
+- **After the switch, sell-outs are inferred from the plan, assuming the kitchen followed it.** If the kitchen deviates a lot, a simple log of actual drops (or "ran out at" times) would make this exact. That is the next step.
 - Lost sales are counted in pieces, not dollars: there are no menu prices in the data.
-- The "drop early" rule is not included in the savings numbers, so real shortfalls should be lower than shown.
+- The 60% coverage level is a judgement call (see above), not an optimum, because the value of a lost sale is unknown.
 - No special handling for holidays, events or weather. A week with a one-off event will push the next weeks' plan up a little until it rolls out of the 8-week window.
 - Small last drops (1-3 pieces around 8:48 PM) are kept as calculated; a kitchen may prefer to fold them into the previous drop.
 
