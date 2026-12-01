@@ -93,7 +93,10 @@ def page(title, active, body, query):
 
 
 def store_today():
-    return datetime.now(ZoneInfo(STORE_TZ)).weekday()
+    try:
+        return datetime.now(ZoneInfo(STORE_TZ)).weekday()
+    except Exception:  # no timezone database (e.g. some Windows installs): use this computer's clock
+        return datetime.now().weekday()
 
 
 def selection(query, plan, sales):
