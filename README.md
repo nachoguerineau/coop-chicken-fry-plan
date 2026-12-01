@@ -36,8 +36,8 @@ The tests that use the real dataset run only if the file is at `data/coop_chicke
 Two views, switched at the top right.
 
 **Kitchen** (`/`, for the fry station, built for a two-second glance)
-- Pick the store and the day (big touch targets; today's weekday is marked with a dot; the page opens on the next service day after the data).
-- One dominant panel: **Start** time, **Fry** N pieces, **Ready** time, and on today's weekday a countdown ("in 12 min").
+- Pick the store and the day (big touch targets). The page opens on **today's weekday in the stores' timezone** (America/New_York, daylight saving handled), marked with a dot.
+- One dominant panel: **Start** time, **Fry** N pieces, **Ready** time. A green **LIVE** label means it follows the store clock: it moves to the next drop and counts down ("in 12 min", refreshed every 30 s), shows the first drop before opening and "done for today" after the last one, and rolls over at midnight. Any other day is a grey **PREVIEW** of that day's plan.
 - One amber **"If low"** line for the current hour: *fewer than N in the warmer? Fry 6 more now.*
 - A compact schedule below: Start / Fry / Ready, one row per drop. Past drops are greyed and the next one is highlighted.
 - All quantities come in standard baskets (multiples of 6 by default), at most 24 per load.
@@ -92,7 +92,7 @@ Once the kitchen follows this plan instead of 24 every hour, the sales file alon
   | Slow day -30% | 68 / 5,961 | 4 / 3,965 | 4 / 4,037 |
 
   Without the "if low" rule a lean plan runs short more than the old schedule; with it, it runs short far less than the old schedule in every scenario and throws out less in every scenario (about half as much on normal and busy days). The rule costs some waste on normal days, which is the price of not running out.
-- **Unit tests (35)** cover CSV parsing and validation, the Kaplan-Meier estimate, batching and drop times, the hold-time simulation (cooked + extra = sold + thrown out, nothing lost), the "if low" rule, basket rounding and fryer capacity, plans after the switch date, that a new export (synthetic) changes the plan only where demand changed, and that changing a test week's sales does not change the drops planned for it.
+- **Unit tests (36)** cover CSV parsing and validation, the Kaplan-Meier estimate, batching and drop times, the hold-time simulation (cooked + extra = sold + thrown out, nothing lost), the "if low" rule, basket rounding and fryer capacity, plans after the switch date, that a new export (synthetic) changes the plan only where demand changed, that every store-weekday plan keeps baskets, load sizes, drop times and weekday mapping right, and that changing a test week's sales does not change the drops planned for it.
 - **End to end:** loading a new export through the page (including different header capitalisation and omitted zero hours), a broken file (rejected with the line number, previous plan kept), a one-week file (warnings, no crash), and the print layout.
 
 ### Results on the supplied data (baskets of 6, last 4 weeks, per week)
@@ -111,6 +111,7 @@ About **350 fewer pieces thrown out a week (about 147 lb)**, roughly **$18k a ye
 - **Confirmed by the owner:** batches of up to 24 pieces, about 12 minutes to cook, cooked chicken held 90 minutes then thrown out, current schedule 24 pieces every hour from 11 AM to 8 PM, both stores.
 - **Estimated:** demand in hours that sold out; sales spread evenly within each half hour.
 - **Proposed by us (not confirmed by the owner):** baskets of 6 as the operating standard.
+- **Assumed:** both stores run on America/New_York time (Philadelphia); one setting (`STORE_TZ` in `app.py`).
 - **Assumed:** next week looks like the last 8 weeks for the same weekday and hour; cost per piece $1.00 (editable); the kitchen follows the drop times and the "if low" rule; 0.42 lb per piece (from the supplied waste file).
 - The supplied "waste log" is exactly 240 cooked minus pieces sold on every day, so it is a calculation, not a record of what was thrown out. The tool does not need it.
 

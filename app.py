@@ -7,7 +7,8 @@ Then open http://127.0.0.1:8765  (kitchen view)  and  /owner  (owner dashboard)
 import argparse
 import html
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
@@ -19,6 +20,7 @@ DEFAULT_COST = 1.00        # ASSUMED $ per piece (raw chicken, breading, oil)
 LBS_PER_PIECE = 0.42       # from the supplied waste file (lbs / pieces)
 MAX_UPLOAD_BYTES = 5_000_000
 STATIC = Path(__file__).with_name("static")
+STORE_TZ = "America/New_York"   # both stores are in Philadelphia (assumption; one setting for all stores)
 DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 STEPS = {6: "Baskets of 6 (recommended)", 8: "Baskets of 8", 1: "Any size"}
@@ -90,11 +92,16 @@ def page(title, active, body, query):
 <main>{body}</main></body></html>"""
 
 
+def store_today():
+    return datetime.now(ZoneInfo(STORE_TZ)).weekday()
+
+
 def selection(query, plan, sales):
+    """Store, chosen weekday (default: today in the stores' timezone)."""
     stores = sorted(plan)
     store = query.get("store") if query.get("store") in plan else stores[0]
-    next_day = (max(day for _, day in sales) + timedelta(days=1)).weekday()
-    return stores, store, as_int(query.get("day"), next_day, 0, 6), next_day
+    today = store_today()
+    return stores, store, as_int(query.get("day"), today, 0, 6), today
 
 
 def store_day_picker(base, stores, store, day, next_day, extra=""):
@@ -160,9 +167,10 @@ def kitchen(query):
 <section class="kitchen-grid">
   <div class="now">
     <div class="card hero" aria-live="polite">
-      <p class="eyebrow" id="hero-label">First drop &middot; {esc(store)} &middot; {DAY_NAMES[day]}</p>
+      <p class="eyebrow"><span class="mode {'live' if day == next_day else 'preview'}" id="mode">{'Live' if day == next_day else 'Preview'}</span>
+        <span id="hero-label">{'Today' if day == next_day else DAY_NAMES[day] + ' plan'} &middot; {esc(store)}</span></p>
       <div class="hero-main">
-        <div><span class="k">Start</span><span class="big" id="hero-time">{clock(first_time)}</span><span class="sub" id="hero-in"></span></div>
+        <div><span class="k">Start</span><span class="big" id="hero-time">{clock(first_time)}</span><span class="sub" id="hero-in">{'first drop' if day == next_day else 'first drop · preview'}</span></div>
         <div class="fry"><span class="k">Fry</span><span class="big" id="hero-qty">{first_pieces}</span><span class="sub">pieces</span></div>
         <div><span class="k">Ready</span><span class="mid" id="hero-ready">{ready(first_time)}</span></div>
       </div>
@@ -181,25 +189,36 @@ def kitchen(query):
 </section>
 <script>
 (function () {{
-  const jsDay = (new Date().getDay() + 6) % 7;            // Monday = 0
-  document.querySelectorAll('.days [data-weekday="' + jsDay + '"]').forEach(a => a.classList.add('today'));
-  if (jsDay !== {day}) return;
-  const now = new Date(), mins = now.getHours() * 60 + now.getMinutes();
-  let next = null;
-  document.querySelectorAll('.sched li').forEach(li => {{
-    if (+li.dataset.min < mins) li.classList.add('done');
-    else if (!next) next = li;
-  }});
+  const TZ = "{STORE_TZ}", DAY = {day};
   const set = (id, v) => document.getElementById(id).textContent = v;
-  if (!next) {{ set('hero-label', 'All drops done for today'); return; }}
-  next.classList.add('next');
-  set('hero-label', 'Next drop');
-  set('hero-time', next.querySelector('.t').textContent);
-  set('hero-qty', next.querySelector('.n').textContent);
-  set('hero-ready', next.querySelector('.r').textContent);
-  set('low-n', next.dataset.low); set('low-x', next.dataset.extra);
-  const wait = +next.dataset.min - mins;
-  set('hero-in', wait <= 0 ? 'now' : 'in ' + wait + ' min');
+  function local() {{                       // weekday (Mon = 0) and minutes in the stores' timezone, DST-aware
+    const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', {{timeZone: TZ, weekday: 'short',
+      hour: 'numeric', minute: 'numeric', hourCycle: 'h23'}}).formatToParts(new Date()).map(x => [x.type, x.value]));
+    return {{day: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(p.weekday), mins: +p.hour * 60 + +p.minute,
+            clock: new Intl.DateTimeFormat('en-US', {{timeZone: TZ, hour: 'numeric', minute: '2-digit'}}).format(new Date())}};
+  }}
+  const start = local();
+  document.querySelectorAll('.days [data-weekday="' + start.day + '"]').forEach(a => a.classList.add('today'));
+  function tick() {{
+    const now = local();
+    if (now.day !== start.day && DAY === start.day) {{ location.href = location.pathname + '?store={quote(store)}'; return; }}
+    if (now.day !== DAY) return;           // preview of another day: static
+    const rows = [...document.querySelectorAll('.sched li')];
+    let next = null;
+    rows.forEach(li => {{ li.classList.remove('next', 'done');
+      if (+li.dataset.min < now.mins) li.classList.add('done'); else if (!next) next = li; }});
+    set('hero-label', 'Now ' + now.clock + ' · {esc(store)}');
+    if (!next) {{ set('hero-in', 'done for today'); set('hero-time', '—'); set('hero-qty', '0'); set('hero-ready', '—'); return; }}
+    next.classList.add('next');
+    set('hero-time', next.querySelector('.t').textContent);
+    set('hero-qty', next.querySelector('.n').textContent);
+    set('hero-ready', next.querySelector('.r').textContent);
+    set('low-n', next.dataset.low); set('low-x', next.dataset.extra);
+    const wait = +next.dataset.min - now.mins;
+    set('hero-in', wait <= 0 ? 'drop now' : wait < 60 ? 'in ' + wait + ' min'
+        : 'in ' + Math.floor(wait / 60) + ' h ' + (wait % 60) + ' min' + (next === rows[0] ? ' · first drop' : ''));
+  }}
+  tick(); setInterval(tick, 30000);
 }})();
 </script>"""
     return page(f"{store} {DAY_NAMES[day]}", "kitchen", body, query)

@@ -213,6 +213,32 @@ class NewExportTests(unittest.TestCase):
         self.assertEqual(three(quiet), three(busy))   # only the changed hours move
         self.assertTrue(all(n % p.BATCH_STEP == 0 for r in busy["Store A"][0] for _, n in r["batches"]))
 
+    def test_every_plan_respects_kitchen_rules_and_weekday_mapping(self):
+        start = date(2026, 9, 7)  # a Monday
+        rows = []
+        for d in range(42):
+            day = start + p.timedelta(days=d)
+            for loc, scale in (("Store A", 1.0), ("Store B", 0.6)):
+                for hour in range(11, 22):
+                    base = {12: 30, 13: 22, 18: 28}.get(hour, 9)
+                    rows.append((day.isoformat(), loc, f"{hour}:00", round(base * scale * (1.5 if day.weekday() == 5 else 1))))
+        plan = p.build_plan(p.load_sales(csv_rows(rows)), p.SERVICE_LEVEL)
+        self.assertEqual(sum(len(days) for days in plan.values()), 14)
+        for loc, days in plan.items():
+            totals = {wd: sum(r["pieces"] for r in rows_) for wd, rows_ in days.items()}
+            self.assertEqual(max(totals, key=totals.get), 5)          # Saturday spike lands on Saturday
+            for rows_ in days.values():
+                for r in rows_:
+                    self.assertEqual(r["pieces"] % p.BATCH_STEP, 0)
+                    self.assertTrue(r["extra"] % p.BATCH_STEP == 0 and 0 < r["extra"] <= p.MAX_BATCH)
+                    self.assertGreaterEqual(r["low_mark"], 1)
+                    for i, (time, n) in enumerate(r["batches"]):
+                        h, m = map(int, time.split(":"))
+                        offset = i * 60 // len(r["batches"])
+                        self.assertEqual(h * 60 + m, r["hour"] * 60 + offset - p.COOK_MINUTES)
+                        self.assertTrue(n % p.BATCH_STEP == 0 and n <= p.MAX_BATCH)
+        self.assertGreater(sum(r["pieces"] for r in plan["Store A"][0]), sum(r["pieces"] for r in plan["Store B"][0]))
+
     def test_new_stores_in_export_appear_in_plan(self):
         plan = p.build_plan(p.load_sales(self.export(lunch=12)), p.SERVICE_LEVEL)
         self.assertEqual(sorted(plan), ["Store A", "Store B"])

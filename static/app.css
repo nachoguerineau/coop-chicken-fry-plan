@@ -76,7 +76,10 @@ a { color: var(--brand); }
 .kitchen-grid { display: grid; gap: 16px; }
 .now { display: grid; gap: 12px; align-content: start; }
 .hero { background: var(--ink); color: #fff; border: 0; padding: 18px 18px 20px; }
-.hero .eyebrow { color: #d6d3cd; margin-bottom: 10px; }
+.hero .eyebrow { color: #d6d3cd; margin-bottom: 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mode { font-size: 11px; font-weight: 800; letter-spacing: .08em; padding: 3px 8px; border-radius: 6px; }
+.mode.live { background: #16a34a; color: #fff; }
+.mode.preview { background: #e7e5e0; color: var(--ink); }
 .hero-main { display: grid; grid-template-columns: 1fr auto; gap: 12px 20px; align-items: end; }
 .hero-main > div { display: grid; }
 .hero-main .k { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: #a8a6a0; font-weight: 700; }
