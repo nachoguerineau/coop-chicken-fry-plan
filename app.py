@@ -16,7 +16,6 @@ import planner
 
 HOST = "127.0.0.1"
 SERVICE_LEVEL = 0.8        # plan to cover the 80th-percentile hour (see README)
-DEFAULT_HOLD_HOURS = 2     # assumption until the owner confirms hold time
 DEFAULT_COST = 1.00        # assumed $ per piece (raw chicken, breading, oil)
 LBS_PER_PIECE = 0.42       # from the supplied waste log (lbs / pieces)
 MAX_UPLOAD_BYTES = 5_000_000
@@ -56,7 +55,7 @@ def render(query):
         parts.append("<p>Load the Toast hourly sales export (CSV) to see the plan.</p>")
         return "".join(parts) + PAGE_FOOT
 
-    hold = as_int(query.get("hold"), DEFAULT_HOLD_HOURS, 1, 4)
+    hold = as_int(query.get("hold"), planner.HOLD_MINUTES, 30, 240) // 30 * 30
     cost = as_money(query.get("cost"), DEFAULT_COST)
     plan = planner.build_plan(sales, SERVICE_LEVEL, hold)
     stores = sorted(plan)
@@ -88,7 +87,7 @@ def render(query):
     parts.append(
         f'<ul class="rules"><li>Max {planner.MAX_BATCH} pieces per batch. Each batch takes '
         f"{planner.COOK_MINUTES} min.</li>"
-        f"<li>Throw out chicken that has been in the warmer more than {hold} hour{'s' if hold > 1 else ''}.</li>"
+        f"<li>Throw out chicken {hold} minutes after it comes out of the fryer.</li>"
         "<li>Warmer empty before the next drop time? Drop the next batch now.</li></ul>"
         '<button onclick="window.print()">Print this sheet</button>')
     parts.append(owner_section(sales, hold, cost, store, day))
@@ -122,7 +121,7 @@ def owner_section(sales, hold, cost, store, day):
 <form method="get" action="/">
 <input type="hidden" name="store" value="{html.escape(store)}"><input type="hidden" name="day" value="{day}">
 <label>Cost per piece $ <input name="cost" value="{cost:.2f}" size="5"></label>
-<label>Max hold (hours) <input name="hold" value="{hold}" size="2"></label>
+<label>Max hold (minutes) <input name="hold" value="{hold}" size="3"></label>
 <button>Update</button></form>
 <p class="money">Both stores: about <b>{saved_total:.0f} pieces</b> less waste a week, worth
 <b>${saved_total * cost:,.0f} a week / ${saved_total * cost * 52:,.0f} a year</b> at ${cost:.2f} a piece.</p>

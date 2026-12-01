@@ -71,16 +71,28 @@ class CalculationTests(unittest.TestCase):
         self.assertEqual(p.quantile([7], 0.9), 7)
 
     def test_simulate_fifo_and_hold_expiry(self):
-        # 10 cooked at 11, 5 sold, the rest expires after 1 hour.
-        self.assertEqual(p.simulate({11: 10}, {11: 5, 12: 5}, 1), (5, 5, 1))
-        # With a 2-hour hold the leftovers cover 12:00.
-        self.assertEqual(p.simulate({11: 10}, {11: 5, 12: 5}, 2), (0, 0, 0))
+        # 10 ready at 11:00, 4 sold 11-12. With a 60-min hold the other 6
+        # expire at 12:00, so all 4 sold in 12-13 are short.
+        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 60), (6, 4, 1))
+        # With 90 minutes they still cover 12:00-12:30 (2 pieces), then 4 expire.
+        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 90), (4, 2, 1))
+        # With 120 minutes they cover the whole 12:00 hour.
+        self.assertEqual(p.simulate({11: 10}, {11: 4, 12: 4}, 120), (2, 0, 0))
+
+    def test_simulate_conserves_pieces(self):
+        cooks, demand = {11: 30, 12: 10, 13: 0}, {11: 12, 12: 25, 13: 9}
+        waste, short, _ = p.simulate(cooks, demand, 90)
+        self.assertAlmostEqual(sum(cooks.values()) - waste, sum(demand.values()) - short)
+
+    def test_second_batch_is_ready_at_half_past(self):
+        self.assertEqual(p.ready_slots(12, 40), [(24, 20), (25, 20)])
+        self.assertEqual(p.ready_slots(12, 0), [])
 
     def test_hourly_cooks_counts_expected_leftovers(self):
         slots = {11: (12, 8), 12: (12, 8)}
-        self.assertEqual(p.hourly_cooks(slots, 1), {11: 12, 12: 12})
-        # 4 pieces expected left from 11:00 reduce the 12:00 cook.
-        self.assertEqual(p.hourly_cooks(slots, 2), {11: 12, 12: 8})
+        self.assertEqual(p.hourly_cooks(slots, 60), {11: 12, 12: 12})
+        # 4 pieces expected left from 11:00 are still good at 12:00.
+        self.assertEqual(p.hourly_cooks(slots, 90), {11: 12, 12: 8})
 
     def test_sold_out_hours_are_raised_to_typical_demand(self):
         sales = {
@@ -108,7 +120,7 @@ class RealDataTests(unittest.TestCase):
             self.assertLessEqual(sum(day_sales.values()), 240)
 
     def test_plan_respects_batch_limit_and_covers_every_hour(self):
-        plan = p.build_plan(self.sales, 0.8, 2)
+        plan = p.build_plan(self.sales, 0.8, p.HOLD_MINUTES)
         self.assertEqual(set(plan), {"Fishtown", "Northern Liberties"})
         for days in plan.values():
             self.assertEqual(set(days), set(range(7)))
@@ -119,7 +131,7 @@ class RealDataTests(unittest.TestCase):
                     self.assertTrue(all(n <= p.MAX_BATCH for _, n in r["batches"]))
 
     def test_backtest_beats_fixed_schedule_on_waste(self):
-        results = p.backtest(self.sales, 0.8, 2)
+        results = p.backtest(self.sales, 0.8, p.HOLD_MINUTES)
         for r in results.values():
             self.assertEqual(r["days"], 14)
             self.assertLess(r["plan_waste"], r["base_waste"])

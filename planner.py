@@ -16,6 +16,7 @@ WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 MAX_BATCH = 24          # pieces per fryer batch (confirmed by the owner)
 COOK_MINUTES = 12       # drop this many minutes before the hour it is needed
+HOLD_MINUTES = 90       # max time under the heat lamp (confirmed by the owner)
 HISTORY_WEEKS = 8       # weeks of history used for the plan
 
 # Current fixed schedule: 24 pieces at the top of every hour, 11:00-20:00.
@@ -145,48 +146,59 @@ def demand_profile(sales, q):
     return dict(profile)
 
 
-def simulate(cooks, demand, hold_hours):
-    """Serve demand first-in-first-out from cooked chicken.
+def ready_slots(hour, pieces):
+    """[(slot, pieces)] for one hour's cook. Slots are half hours (hour * 2):
+    the first batch is ready on the hour, a second one at half past."""
+    batches = split_batches(pieces)
+    return [(hour * 2 + i * 2 // len(batches), n) for i, n in enumerate(batches)]
 
-    cooks/demand: {hour: pieces}. A piece cooked for hour h can be sold in
-    hours h .. h + hold_hours - 1, then it is discarded.
-    Returns (waste, shortfall, short_hours).
+
+def serve(lots, slot, need, hold_minutes):
+    """Drop expired lots, then sell `need` pieces oldest-first.
+    Returns (remaining lots, expired pieces, unmet demand)."""
+    hold_slots = hold_minutes // 30
+    expired = sum(n for s, n in lots if s <= slot - hold_slots)
+    lots = [[s, n] for s, n in lots if s > slot - hold_slots]
+    for lot in lots:
+        used = min(lot[1], need)
+        lot[1] -= used
+        need -= used
+    return [lot for lot in lots if lot[1] > 0], expired, need
+
+
+def simulate(cooks, demand, hold_minutes):
+    """Run one store-day in half-hour steps, demand split evenly per half hour.
+
+    cooks/demand: {hour: pieces}. A piece is discarded `hold_minutes` after
+    it is ready. Returns (waste, shortfall, short_hours).
     """
     lots, waste, short, short_hours = [], 0.0, 0.0, 0
     for hour in sorted(set(cooks) | set(demand)):
-        waste += sum(n for h, n in lots if h <= hour - hold_hours)
-        lots = [[h, n] for h, n in lots if h > hour - hold_hours]
-        if cooks.get(hour, 0) > 0:
-            lots.append([hour, cooks[hour]])
-        need = demand.get(hour, 0)
-        for lot in lots:
-            used = min(lot[1], need)
-            lot[1] -= used
-            need -= used
-        lots = [lot for lot in lots if lot[1] > 0]
-        short += need
-        short_hours += need > 0
+        ready = ready_slots(hour, cooks.get(hour, 0))
+        hour_short = 0.0
+        for slot in (hour * 2, hour * 2 + 1):
+            lots += [[s, n] for s, n in ready if s == slot]
+            lots, expired, unmet = serve(lots, slot, demand.get(hour, 0) / 2, hold_minutes)
+            waste += expired
+            hour_short += unmet
+        short += hour_short
+        short_hours += hour_short > 0
     waste += sum(n for _, n in lots)
     return waste, short, short_hours
 
 
-def hourly_cooks(slots, hold_hours):
-    """Pieces to cook per hour for one store-day: top up to the target,
-    counting chicken expected to be left over from earlier hours."""
+def hourly_cooks(slots, hold_minutes):
+    """Pieces to cook per hour for one store-day: top up to the hour's target,
+    counting chicken expected to still be good from earlier hours."""
     cooks, lots = {}, []
     for hour in sorted(slots):
         target, typical = slots[hour]
-        lots = [[h, n] for h, n in lots if h > hour - hold_hours]
-        on_hand = sum(n for _, n in lots)
-        cooks[hour] = max(0, math.ceil(target - on_hand))
-        if cooks[hour]:
-            lots.append([hour, cooks[hour]])
-        need = typical
-        for lot in lots:
-            used = min(lot[1], need)
-            lot[1] -= used
-            need -= used
-        lots = [lot for lot in lots if lot[1] > 0]
+        usable = [[s, n] for s, n in lots if s > hour * 2 - hold_minutes // 30]
+        cooks[hour] = max(0, math.ceil(target - sum(n for _, n in usable)))
+        ready = ready_slots(hour, cooks[hour])
+        for slot in (hour * 2, hour * 2 + 1):
+            lots += [[s, n] for s, n in ready if s == slot]
+            lots, _, _ = serve(lots, slot, typical / 2, hold_minutes)
     return cooks
 
 
@@ -206,12 +218,12 @@ def drop_time(hour, batch_index, batch_count):
     return f"{minutes // 60}:{minutes % 60:02d}"
 
 
-def build_plan(sales, q, hold_hours):
+def build_plan(sales, q, hold_minutes):
     """{location: {weekday: [{'hour', 'pieces', 'batches': [(time, pieces)]}]}}."""
     plan = defaultdict(dict)
     for (location, weekday), slots in sorted(demand_profile(recent_history(sales), q).items()):
         rows = []
-        for hour, pieces in hourly_cooks(slots, hold_hours).items():
+        for hour, pieces in hourly_cooks(slots, hold_minutes).items():
             batches = split_batches(pieces)
             rows.append({
                 "hour": hour,
@@ -222,7 +234,7 @@ def build_plan(sales, q, hold_hours):
     return dict(plan)
 
 
-def backtest(sales, q, hold_hours, test_days=14):
+def backtest(sales, q, hold_minutes, test_days=14):
     """Plan from earlier data, score it on the last `test_days` days.
 
     Returns per-location totals for the plan and the current fixed schedule
@@ -243,8 +255,8 @@ def backtest(sales, q, hold_hours, test_days=14):
     results = defaultdict(lambda: dict.fromkeys(keys, 0))
     for (location, day), day_sales in test.items():
         r = results[location]
-        cooks = hourly_cooks(profile.get((location, day.weekday()), {}), hold_hours)
-        waste, short, short_hours = simulate(cooks, day_sales, hold_hours)
+        cooks = hourly_cooks(profile.get((location, day.weekday()), {}), hold_minutes)
+        waste, short, short_hours = simulate(cooks, day_sales, hold_minutes)
         base_cooked = BASELINE_BATCH * len(BASELINE_HOURS)
         r["days"] += 1
         r["sold"] += sum(day_sales.values())
