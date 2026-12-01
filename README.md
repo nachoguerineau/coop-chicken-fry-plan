@@ -6,30 +6,53 @@ It reads the Toast hourly sales export, so next week's export can be loaded with
 
 ## Run it on your computer
 
-**Prerequisites:** Python 3.9 or newer. Nothing else: the tool uses only the Python standard library, so there is nothing to install. No accounts, keys or internet connection are needed.
+### Requirements
+- **Python 3.9 or newer** (`python3 --version`). Only portable standard-library code (tested on Linux; on Windows, type `python` instead of `python3` if that is how Python is installed).
+- **No other dependencies:** only the Python standard library. Nothing to `pip install`, no accounts, keys, servers or internet connection.
+- Any modern browser.
 
-1. Get the code:
-   ```
-   git clone https://github.com/nachoguerineau/coop-chicken-fry-plan.git
-   cd coop-chicken-fry-plan
-   ```
-2. Find the Coop Chicken sales file among the supplied datasets: **`toast_hourly_sales.csv`**, the file with the columns `date, location, hour, fried_chicken_pieces_sold` (stores Fishtown and Northern Liberties).
-   > Note: in the supplied download this file sits in the folder named `greenhouse_bowls/`. The folder names for Coop Chicken and Greenhouse Bowls are swapped; the file contents are what identify it.
-3. Start the tool, pointing it at that file (or skip `--data` and upload the file in the browser instead):
-   ```
-   python3 app.py --data path/to/toast_hourly_sales.csv
-   ```
-   You should see: `Coop Chicken fry plan running at http://127.0.0.1:8765  (Ctrl+C to stop)`
-4. Open **http://127.0.0.1:8765** in your browser (kitchen view). The owner dashboard is at **http://127.0.0.1:8765/owner**.
-5. Stop it with `Ctrl+C`.
+### 1. Get the code
+```
+git clone https://github.com/nachoguerineau/coop-chicken-fry-plan.git
+cd coop-chicken-fry-plan
+```
 
-Options: `--port 8000` to use a different port. The server only listens on `127.0.0.1` (your own computer).
+### 2. Try it straight away with synthetic data (optional)
+```
+python3 make_sample_data.py
+python3 app.py --data sample_data/synthetic_8_weeks.csv
+```
+`make_sample_data.py` writes two **synthetic** files to `sample_data/` (fictional stores "Sample Store North/South"; not customer data):
+- `synthetic_8_weeks.csv`: 8 weeks of hourly sales.
+- `synthetic_12_weeks_busier.csv`: the same plus 4 weeks in which lunch got 40% busier. Upload it (step 5) and the lunch drops go up (Sample Store North: 396 to 546 lunch pieces a week) while quiet hours stay put.
 
-**Run the tests** (from the repo folder):
+### 3. Run it on the assessment data
+The tool needs one file from the supplied datasets: **`toast_hourly_sales.csv`** (columns `date, location, hour, fried_chicken_pieces_sold`; stores Fishtown and Northern Liberties).
+> In the supplied download this file is in the folder named `greenhouse_bowls/`: the Coop Chicken and Greenhouse Bowls folder names are swapped. The file contents identify it.
+
+Put it anywhere (for example a `data/` folder inside the repo, which git ignores) and start the app pointing at it:
+```
+python3 app.py --data path/to/toast_hourly_sales.csv
+```
+You should see: `Coop Chicken fry plan running at http://127.0.0.1:8765  (Ctrl+C to stop)`.
+(You can also start with just `python3 app.py` and upload the file in the browser, step 5.)
+
+Options: `--port 8000` to use another port; `--plan-start YYYY-MM-DD` once the kitchen has switched to the plan (see "After the switch"). The app only listens on `127.0.0.1`, your own computer.
+
+### 4. Open it in your browser
+- Kitchen view: **http://127.0.0.1:8765**
+- Owner dashboard: **http://127.0.0.1:8765/owner**
+
+Stop the app with `Ctrl+C` in the terminal.
+
+### 5. Load next week's export
+Each week, export the same Toast hourly report (all history you want included, e.g. the last 8+ weeks) and, on the **Owner** page, under **Data & settings**, click **Load Toast hourly export (CSV)** and choose the file. The file is checked first: if anything is wrong (missing column, bad value, duplicate row) the page says exactly what and on which line, and keeps the previous plan. Otherwise every recommendation, chart and figure is recalculated from the new file immediately. Column names are not case sensitive, extra columns are ignored, and hours with no sales may be left out. (Restarting with `--data newfile.csv` does the same.)
+
+### 6. Run the tests
 ```
 python3 -m unittest -v
 ```
-The tests that use the real dataset run only if the file is at `data/coop_chicken/toast_hourly_sales.csv`; otherwise they are skipped and all other tests still run.
+All tests use built-in synthetic data. Three extra checks run against the assessment file only if it is at `data/coop_chicken/toast_hourly_sales.csv`; otherwise they are skipped.
 
 ## What you will see
 
@@ -51,7 +74,7 @@ Two views, switched at the top right.
 - Store-by-store table (including fryer loads), sensitivity table (coverage and cost per piece), and facts vs assumptions.
 - **Data & settings:** load a new export, set the cost per piece, choose the batch standard, and set "Kitchen started this plan on" (see "After the switch" below; also `--plan-start YYYY-MM-DD`).
 
-**Loading next week's export:** on the Owner view, use "Load Toast hourly export (CSV)" under Data & settings (or start the app with `--data`). The file is checked first; if something is wrong (missing column, bad value, duplicate row) the page says exactly what and on which line, and keeps the previous plan. Column names are not case sensitive, extra columns are ignored, and hours with no sales may be left out of the file.
+**Loading next week's export:** see step 5 above. On the Owner view, use "Load Toast hourly export (CSV)" under Data & settings (or start the app with `--data`). The file is checked first; if something is wrong (missing column, bad value, duplicate row) the page says exactly what and on which line, and keeps the previous plan. Column names are not case sensitive, extra columns are ignored, and hours with no sales may be left out of the file.
 
 ## How the plan is made
 
@@ -126,8 +149,9 @@ About **350 fewer pieces thrown out a week (about 147 lb)**, roughly **$18k a ye
 ## Project layout
 
 ```
-app.py        local web app: kitchen view and owner dashboard (standard library http.server)
-static/       stylesheet
-planner.py    data loading, validation, demand estimate, batching, simulation, backtest
-tests/        unit tests (python3 -m unittest)
+app.py               local web app: kitchen view and owner dashboard (standard library http.server)
+planner.py           data loading, validation, demand estimate, batching, simulation, backtest
+static/app.css       stylesheet
+make_sample_data.py  writes synthetic sample exports to sample_data/
+tests/               unit tests (python3 -m unittest)
 ```

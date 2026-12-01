@@ -30,3 +30,6 @@ venv/
 *.swp
 *.tmp
 *.log
+
+# Synthetic sample files (regenerate with make_sample_data.py)
+sample_data/
