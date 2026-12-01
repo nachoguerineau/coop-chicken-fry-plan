@@ -323,7 +323,7 @@ vs {fmt.format(now)} today</p></div>"""
     kpis = (
         kpi("Thrown out / week", per_wk["base_waste"], per_wk["plan_waste"], " pcs")
         + kpi("Customers short / week", per_wk["base_short"], per_wk["plan_short"], " pcs")
-        + kpi(f"Days out at lunch, last {test_days} days", t["base_lunch_out_days"], t["plan_lunch_out_days"], " days")
+        + kpi("Days out at lunch", t["base_lunch_out_days"], t["plan_lunch_out_days"], f" of {t['days']} store-days")
         + f"""<div class="card kpi money"><p class="eyebrow">Projected saving / year</p>
 <p class="kpi-main">${saved * cost * 52:,.0f}</p>
 <p class="kpi-sub">{saved:.0f} pcs ({saved * LBS_PER_PIECE:.0f} lb) less waste a week at ${cost:.2f}/pc &middot; <a href="#settings">change</a></p></div>""")
